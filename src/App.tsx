@@ -31,6 +31,14 @@ type Page = 'Dashboard' | 'Library' | 'Storage locations' | 'Upload history'
 type PendingFile = { clientId: string; file: File; checksum: string; included: boolean; accountId: string }
 type PlannedJob = { clientId: string; filename: string; size: number; checksum: string; accepted: boolean; error?: string; account?: { id: string; provider: string; providerName: string; email: string } }
 type AllocationGroup = { key: string; name: string; account: NonNullable<PlannedJob['account']>; files: PlannedJob[]; totalBytes: number }
+type AuthMode = 'login' | 'register' | 'forgot' | 'reset' | 'verify'
+const authErrorMessages: Record<string, string> = {
+  google_state: 'Google sign-in expired or could not be validated. Please try again.',
+  google_cancelled: 'Google sign-in was cancelled.',
+  google_account_exists: 'That email already has a Nimbus account. Sign in with your password to continue.',
+  account_unavailable: 'This account is unavailable. Contact support if you believe this is an error.',
+  google_failed: 'Google sign-in could not be completed. Please try again.',
+}
 
 const formatBytes = (value: number | null | undefined) => {
   if (!Number.isFinite(value)) return 'Unavailable'
@@ -81,10 +89,19 @@ function ProviderIcon({ provider }: { provider: string }) {
 export default function App() {
   const [csrfToken, setCsrfToken] = useState('')
   const [authenticated, setAuthenticated] = useState(false)
-  const [health, setHealth] = useState<{ authConfigured: boolean; encryptionConfigured: boolean; providers: ProviderInfo[] } | null>(null)
+  const [health, setHealth] = useState<{ emailConfigured: boolean; googleAuthConfigured: boolean; encryptionConfigured: boolean; providers: ProviderInfo[] } | null>(null)
+  const [authMode, setAuthMode] = useState<AuthMode>(() => {
+    const params = new URLSearchParams(window.location.search)
+    return params.has('verify_email') ? 'verify' : params.has('reset_password') ? 'reset' : 'login'
+  })
+  const [authNotice, setAuthNotice] = useState('')
+  const [authToken, setAuthToken] = useState(() => new URLSearchParams(window.location.search).get('reset_password') ?? '')
   const [data, setData] = useState<Bootstrap | null>(null)
   const [page, setPage] = useState<Page>('Dashboard')
-  const [error, setError] = useState('')
+  const [error, setError] = useState(() => {
+    const authError = new URLSearchParams(window.location.search).get('auth_error')
+    return authError ? authErrorMessages[authError] ?? 'Sign-in could not be completed.' : ''
+  })
   const [busy, setBusy] = useState(false)
   const [search, setSearch] = useState('')
   const [providerFilter, setProviderFilter] = useState('all')
@@ -106,6 +123,7 @@ export default function App() {
   const [historyTotal, setHistoryTotal] = useState(0)
   const picker = useRef<HTMLInputElement>(null)
   const retryPicker = useRef<HTMLInputElement>(null)
+  const authLinkProcessed = useRef(false)
 
   const loadData = useCallback(async () => {
     const fresh = await request<Bootstrap>('/api/bootstrap')
@@ -129,6 +147,33 @@ export default function App() {
     void fetch('/api/health').then(response => response.json()).then(setHealth).catch(() => setHealth(null))
     queueMicrotask(() => { void loadSession() })
   }, [loadSession])
+
+  useEffect(() => {
+    if (authLinkProcessed.current) return
+    authLinkProcessed.current = true
+    const params = new URLSearchParams(window.location.search)
+    const verificationToken = params.get('verify_email')
+    if (verificationToken) {
+      void request<{ message: string }>('/api/auth/verify-email', '', {
+        method: 'POST', body: JSON.stringify({ token: verificationToken }),
+      }).then(result => {
+        setAuthMode('login')
+        setAuthNotice(result.message)
+      }).catch(cause => {
+        setAuthMode('login')
+        setError(cause instanceof Error ? cause.message : 'Email verification failed')
+      }).finally(() => {
+        params.delete('verify_email')
+        window.history.replaceState({}, '', `${window.location.pathname}${params.toString() ? `?${params}` : ''}`)
+      })
+    } else if (params.has('reset_password')) {
+      params.delete('reset_password')
+    }
+    if (params.has('auth_error')) params.delete('auth_error')
+    if (!verificationToken) {
+      window.history.replaceState({}, '', `${window.location.pathname}${params.toString() ? `?${params}` : ''}`)
+    }
+  }, [])
 
   useEffect(() => {
     if (!authenticated) return
@@ -176,18 +221,50 @@ export default function App() {
   const activeJobs = jobs.filter(job => ['Preparing', 'Uploading', 'Verifying', 'Retrying', 'Paused'].includes(job.status))
   const latestSync = Math.max(0, ...connectedAccounts.map(account => account.lastSyncedAt ?? 0))
 
-  const login = async (event: FormEvent<HTMLFormElement>) => {
+  const submitAuth = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
     setBusy(true)
     setError('')
-    const password = new FormData(event.currentTarget).get('password')
+    setAuthNotice('')
+    const values = new FormData(event.currentTarget)
     try {
-      const result = await request<{ csrfToken: string }>('/api/auth/login', '', { method: 'POST', body: JSON.stringify({ password }) })
-      setCsrfToken(result.csrfToken)
-      setAuthenticated(true)
-      await loadData()
+      if (authMode === 'login') {
+        const result = await request<{ csrfToken: string }>('/api/auth/login', '', {
+          method: 'POST',
+          body: JSON.stringify({ email: values.get('email'), password: values.get('password') }),
+        })
+        setCsrfToken(result.csrfToken)
+        setAuthenticated(true)
+        await loadData()
+      } else if (authMode === 'register') {
+        const result = await request<{ message: string }>('/api/auth/register', '', {
+          method: 'POST',
+          body: JSON.stringify({
+            fullName: values.get('fullName'), email: values.get('email'),
+            password: values.get('password'), confirmPassword: values.get('confirmPassword'),
+          }),
+        })
+        setAuthNotice(result.message)
+        setAuthMode('login')
+      } else if (authMode === 'forgot') {
+        const result = await request<{ message: string }>('/api/auth/password/forgot', '', {
+          method: 'POST', body: JSON.stringify({ email: values.get('email') }),
+        })
+        setAuthNotice(result.message)
+        setAuthMode('login')
+      } else if (authMode === 'reset') {
+        const result = await request<{ message: string }>('/api/auth/password/reset', '', {
+          method: 'POST',
+          body: JSON.stringify({
+            token: authToken, password: values.get('password'), confirmPassword: values.get('confirmPassword'),
+          }),
+        })
+        setAuthNotice(result.message)
+        setAuthToken('')
+        setAuthMode('login')
+      }
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : 'Login failed')
+      setError(cause instanceof Error ? cause.message : 'Authentication request failed')
     } finally { setBusy(false) }
   }
 
@@ -392,7 +469,10 @@ export default function App() {
   }
 
   if (!authenticated) {
-    return <LoginPage onSubmit={login} busy={busy} error={error} health={health} />
+    return <LoginPage
+      mode={authMode} onModeChange={mode => { setAuthMode(mode); setError(''); setAuthNotice('') }}
+      onSubmit={submitAuth} busy={busy} error={error} notice={authNotice} health={health}
+    />
   }
 
   return (
@@ -502,23 +582,59 @@ export default function App() {
 const EMPTY_MEDIA: Media[] = []
 const EMPTY_JOBS: Job[] = []
 
-function LoginPage({ onSubmit, busy, error, health }: {
-  onSubmit: (event: FormEvent<HTMLFormElement>) => void; busy: boolean; error: string
-  health: { authConfigured: boolean; encryptionConfigured: boolean; providers: ProviderInfo[] } | null
+function LoginPage({ mode, onModeChange, onSubmit, busy, error, notice, health }: {
+  mode: AuthMode
+  onModeChange: (mode: AuthMode) => void
+  onSubmit: (event: FormEvent<HTMLFormElement>) => void
+  busy: boolean
+  error: string
+  notice: string
+  health: { emailConfigured: boolean; googleAuthConfigured: boolean; encryptionConfigured: boolean; providers: ProviderInfo[] } | null
 }) {
+  const heading = mode === 'register' ? 'Create your private library account'
+    : mode === 'forgot' ? 'Reset your password'
+      : mode === 'reset' ? 'Choose a new password'
+        : mode === 'verify' ? 'Verifying your email'
+          : 'Sign in to your private library'
+  const description = mode === 'register' ? 'Create an account to securely store your library.'
+    : mode === 'forgot' ? 'We’ll email a reset link if an eligible account exists.'
+      : mode === 'reset' ? 'Choose a new password of at least 12 characters.'
+        : mode === 'verify' ? 'Please wait while we validate your verification link.'
+          : 'Your files and storage connections are private to your account.'
   return <div className="login-page">
     <div className="login-card">
       <div className="brand login-brand"><div className="brand-mark"><Cloud size={20} /></div><span>Nimbus</span></div>
-      <h1>Sign in to your private library</h1>
-      <p>Access is limited to the provisioned owner account.</p>
+      <h1>{heading}</h1>
+      <p>{description}</p>
       {!health && <div className="setup-notice"><CircleAlert size={17} /><span>The application server is unreachable. Start the API server before signing in.</span></div>}
-      {health && !health.authConfigured && <div className="setup-notice"><CircleAlert size={17} /><span>Owner login is not configured. Set <code>OWNER_PASSWORD_HASH</code> on the server before using the app.</span></div>}
+      {health && !health.emailConfigured && ['register', 'forgot'].includes(mode) && <div className="setup-notice"><CircleAlert size={17} /><span>Email delivery is not configured. Set <code>RESEND_API_KEY</code> and <code>EMAIL_FROM</code> on the server.</span></div>}
       {error && <div className="alert"><CircleAlert size={16} />{error}</div>}
-      <form onSubmit={onSubmit}>
-        <label htmlFor="owner-password">Owner password</label>
-        <input id="owner-password" name="password" type="password" autoComplete="current-password" required />
-        <button className="primary-button" disabled={busy || !health?.authConfigured}>{busy ? 'Signing in…' : 'Sign in securely'}</button>
-      </form>
+      {notice && <div className="auth-notice"><CheckCircle2 size={15} />{notice}</div>}
+      {mode === 'verify' ? <div className="auth-progress"><LoaderCircle className="spin" size={18} /> Checking your verification link…</div> : <form onSubmit={onSubmit}>
+        {mode === 'register' && <>
+          <label htmlFor="full-name">Full name</label>
+          <input id="full-name" name="fullName" type="text" autoComplete="name" maxLength={100} required />
+        </>}
+        {['login', 'register', 'forgot'].includes(mode) && <>
+          <label htmlFor="email">Email address</label>
+          <input id="email" name="email" type="email" autoComplete="email" maxLength={254} required />
+        </>}
+        {['login', 'register', 'reset'].includes(mode) && <>
+          <label htmlFor="password">{mode === 'login' ? 'Password' : 'Password (12+ characters)'}</label>
+          <input id="password" name="password" type="password" autoComplete={mode === 'login' ? 'current-password' : 'new-password'} minLength={mode === 'login' ? undefined : 12} required />
+        </>}
+        {['register', 'reset'].includes(mode) && <>
+          <label htmlFor="confirm-password">Confirm password</label>
+          <input id="confirm-password" name="confirmPassword" type="password" autoComplete="new-password" minLength={12} required />
+        </>}
+        <button className="primary-button" disabled={busy || (mode === 'register' && !health?.emailConfigured)}>
+          {busy ? <LoaderCircle className="spin" size={15} /> : null}
+          {busy ? 'Please wait…' : mode === 'register' ? 'Create account' : mode === 'forgot' ? 'Send reset link' : mode === 'reset' ? 'Update password' : 'Sign in securely'}
+        </button>
+      </form>}
+      {health?.googleAuthConfigured && ['login', 'register'].includes(mode) && <a className="google-button" href="/api/auth/google/start">Continue with Google</a>}
+      {mode === 'login' && <div className="auth-links"><button onClick={() => onModeChange('forgot')}>Forgot password?</button><button onClick={() => onModeChange('register')}>Create an account</button></div>}
+      {mode !== 'login' && mode !== 'verify' && <div className="auth-links"><button onClick={() => onModeChange('login')}>Back to sign in</button></div>}
       <small><ShieldCheck size={14} /> Private session · HTTP-only cookie · 12-hour expiry</small>
     </div>
   </div>
