@@ -1,0 +1,12 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "tlotlang-stage67-test-pages-replace-with-unique-suffix",
+  "pages_build_output_dir": "./dist",
+  "compatibility_date": "2026-12-13",
+  "services": [
+    {
+      "binding": "API",
+      "service": "tlotlang-stage67-test-worker-replace-with-unique-suffix"
+    }
+  ]
+}

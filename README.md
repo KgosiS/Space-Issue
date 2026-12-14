@@ -5,14 +5,14 @@ Nimbus is a multi-user photo and video library. Each account has its own verifie
 ## Local setup
 
 1. Install Node.js 24 or later and run `npm install`.
-2. Copy `.env.example` to `.env`. Configure Resend with a verified sender domain:
+2. Copy `.env.example` to `.env` for the existing Express backend. Its production startup currently requires Resend for registration and recovery email:
 
    ```sh
    RESEND_API_KEY=re_...
    EMAIL_FROM="Nimbus <noreply@your-verified-domain>"
    ```
 
-   Set `APP_BASE_URL` to the address where users open Nimbus. Registration and password recovery require email delivery; the API does not fake successful delivery. Keep `TOKEN_ENCRYPTION_KEY` and SQLite backups private; losing the key makes saved provider tokens unusable.
+   Set `APP_BASE_URL` to the address where users open Nimbus. The Express backend does not fake successful delivery. This Resend configuration is not required by the Cloudflare Worker. Keep `TOKEN_ENCRYPTION_KEY` and SQLite backups private; losing the key makes saved provider tokens unusable.
 
 3. Configure Google sign-in in a Google OAuth client. Add this callback URL and set `GOOGLE_AUTH_CLIENT_ID`, `GOOGLE_AUTH_CLIENT_SECRET`, and `GOOGLE_AUTH_REDIRECT_URI`:
 
@@ -48,16 +48,162 @@ This repository does not include OAuth client credentials, a deployed TLS endpoi
 
 Before exposing this service, deploy it behind HTTPS, configure `NODE_ENV=production`, `APP_BASE_URL`, Resend and Google sign-in credentials, and (only when behind a trusted reverse proxy) `TRUST_PROXY=true`. Persist and protect `DATA_DIRECTORY`, configure upload limits at every proxy layer, and test account consent, quota refresh, uploads, downloads, and access control using real provider accounts.
 
-Subscription billing (including Paystack), administrative tooling, legal documents, data export, and production deployment automation are not part of the current multi-user authentication milestone. Do not represent these as implemented or claim POPIA/legal compliance without an appropriate review.
+Subscription billing (including Paystack), administrative tooling, legal documents, and production deployment automation are not implemented. Do not claim POPIA/legal compliance without an appropriate review.
 
-Upload sessions at the cloud providers are used during a live transfer, but provider session URLs and source-file chunks are not retained for resuming a transfer after the application server itself restarts. Account disconnection, trash/restore, cross-provider moves, EXIF date extraction, generated thumbnails, and importing files that were not uploaded through Nimbus are not implemented yet. Do not treat this as a finished production cloud-storage service until those workflows and the real-account acceptance test are completed.
+The Cloudflare Worker upload path uses provider upload sessions and saves encrypted session capabilities plus metadata in D1; it never receives media bytes. Resuming after a refresh requires reselecting the original file and matching its local checksum. Mobile browsers may suspend uploads in the background. The retained Express fallback still uses its existing server-proxied upload path and is not the direct-upload architecture. Trash/restore, cross-provider moves, EXIF date extraction, generated thumbnails, and importing files that were not uploaded through Nimbus are not implemented. Real provider/browser acceptance tests remain outstanding.
+
+## Cloudflare authentication migration (Stage 3)
+
+The existing Express backend and its local functionality remain available through `npm run dev`. The Worker implements D1-backed authentication, sessions, CSRF validation, provider connections, account management, tenant-scoped upload jobs, and direct-upload coordination. No production data has been imported.
+
+The Pages Function at `functions/api/[[path]].js` forwards only `/api/*` to the Worker through the `API` Service Binding. Pages continues to serve Vite assets and frontend routes. This is same-origin routing for API coordination; browser uploads and previews connect directly to provider URLs and therefore depend on provider/browser CORS and link behavior. No production data has been imported.
+
+### Local Cloudflare development
+
+Install dependencies and apply the schema to Wrangler's local D1 database (not a Cloudflare account):
+
+```sh
+npm install
+npm run d1:migrate:local
+```
+
+In one terminal, start the local Worker:
+
+```sh
+npm run dev:cloudflare
+```
+
+In another terminal, build the Pages assets and start the local Pages preview:
+
+```sh
+npm run build
+npm run preview:pages
+```
+
+The Pages preview listens on `http://localhost:8790` and binds its `API` service to the local Worker named `tlotlang-private-cloud-api`. Check the frontend and API through that same origin:
+
+```sh
+curl -i http://localhost:8790/
+curl -i http://localhost:8790/api/health
+curl -i http://localhost:8790/api/not-implemented
+```
+
+Worker-local variables and secrets can be supplied in the ignored `.dev.vars` file at the repository root; the Worker does not load the Express `.env` file. Do not commit `.dev.vars` or put credentials in the Vite frontend. For OAuth through the local Pages preview, use `http://localhost:8790` as the callback origin and set `APP_BASE_URL=http://localhost:8790`. The configured provider redirect URI must exactly match the path for that provider. `http://localhost:8788` is the Worker-only origin and is not the callback origin when requests go through Pages.
+
+Wrangler runs in local mode and stores the ordinary development database under the ignored `.wrangler/state` directory. `npm run test:cloudflare` instead creates disposable local databases, applies migrations there, runs authentication, provider, direct-upload, integrity, and importer tests, then removes the temporary databases. It does not use or alter the ordinary local D1 data.
+
+### Cloudflare configuration
+
+- `wrangler.jsonc` is the standard root Pages configuration. It configures the `dist` output and the `API` Service Binding to the Worker named `tlotlang-private-cloud-api`.
+- `wrangler.worker.jsonc` configures the API Worker, D1 binding `DB`, and D1 migrations. Local Worker and migration scripts explicitly use this file.
+- `functions/api/[[path]].js` is the Pages API proxy. It forwards Worker responses and returns JSON `502`/`503` errors if the service binding cannot be used.
+- The Worker health endpoint runs `SELECT 1 AS ok` through D1. It reports `database: connected` only after a successful result; missing bindings, query errors, and unexpected results return `503` without disclosing database details.
+- `migrations/0001_initial.sql` prepares the application schema; `migrations/0002_auth_rate_limits.sql` adds D1-backed rate limits; `migrations/0003_provider_preferences.sql` adds tenant-owned upload-destination preferences; `migrations/0004_direct_upload_sessions.sql` adds encrypted upload-session state to metadata-only jobs; `migrations/0005_password_recovery_codes.sql` adds one-time password recovery-code hashes.
+- Passwords created by the Worker use PBKDF2-HMAC-SHA-256; existing Scrypt hashes are verified and upgraded after a successful login. Session cookies are HTTP-only, `SameSite=Lax`, `Secure` on HTTPS, and 12-hour; D1 stores only a SHA-256 session-token hash. Protected reads scope by the authenticated user ID.
+- Sensitive authenticated operations use a shared D1 counter keyed by the route and session-token hash; unauthenticated attempts are keyed by client IP. Daily scheduled cleanup removes stale counters and expired authentication/OAuth state. This is a baseline abuse control, not a substitute for a broader abuse-monitoring system.
+- When email delivery is unavailable, existing Google SSO can provide email-free sign-in. Signed-in customers can generate ten one-time recovery codes; only code hashes are stored, codes expire after 90 days, and using one changes the password and revokes sessions. Generating new codes invalidates all previously issued codes. Save the codes outside this application; there is no email-based recovery path without a tested email service.
+- The Account & data page streams a tenant-scoped NDJSON export of profile, provider-account, media, batch, and upload metadata. It excludes password hashes, sessions, provider tokens, and temporary upload-session URLs; actual media files are not included. Deletion requires a session created within the prior ten minutes, CSRF validation, and exact email confirmation. It deletes Tlotlang rows through D1 cascades but never deletes files in connected provider accounts; retained backups are not immediately rewritten.
+- The daily Worker cron clears expired provider upload-session capabilities and marks unfinished jobs failed, while retaining provider files and account credentials. Users can reselect the original file to retry; expiry cleanup does not silently choose another provider.
+- `public/_headers` applies the static Pages CSP, HSTS, frame, MIME, and referrer policies. The API Worker and Pages Function attach restrictive API response headers. This policy allows the origins used by the direct-upload client but does not establish that the providers' CORS policies work in real browsers.
+- Vite builds Pages assets into `dist`. For a Cloudflare Pages Git project, use build command `npm run build` and output directory `dist`.
+
+The checked-in D1 ID in `wrangler.worker.jsonc` is a local-development placeholder. Do not deploy it. No Cloudflare account credentials, bindings, or production configuration are included in these files.
+
+Configure Worker authentication using Cloudflare environment settings (not `.env`):
+
+| Purpose | Cloudflare setting |
+| --- | --- |
+| D1 binding | `DB` |
+| Google sign-in | Variable `GOOGLE_AUTH_CLIENT_ID`; secret `GOOGLE_AUTH_CLIENT_SECRET`; variable `GOOGLE_AUTH_REDIRECT_URI` |
+| App URL | Variable `APP_BASE_URL` |
+| Optional email delivery | Service Binding `EMAIL_DELIVERY` |
+| Provider-token encryption/decryption | Secret `TOKEN_ENCRYPTION_KEY` |
+| Google Drive | Variable `GOOGLE_CLIENT_ID`; secret `GOOGLE_CLIENT_SECRET`; variable `GOOGLE_REDIRECT_URI` |
+| Microsoft OneDrive | Variable `MICROSOFT_CLIENT_ID`; secret `MICROSOFT_CLIENT_SECRET`; variable `MICROSOFT_REDIRECT_URI` |
+| Dropbox | Variable `DROPBOX_CLIENT_ID`; secret `DROPBOX_CLIENT_SECRET`; variable `DROPBOX_REDIRECT_URI` |
+
+Google SSO uses a one-time state and nonce, a callback-scoped HTTP-only cookie, and Google signature/claim validation. Existing password accounts are not automatically linked to Google by matching email.
+
+### Cloud storage connections (Stage 4)
+
+The Worker supports simultaneous Google Drive, Microsoft OneDrive, and Dropbox connections for each tenant. Provider OAuth start requires the authenticated session and CSRF token; callbacks verify the one-time hashed state, its provider and user ownership, expiry, callback origin, and the callback-scoped HTTP-only cookie. Provider identities are linked only to the authenticated Tlotlang user that started the flow. Access and refresh tokens are encrypted in D1 using the existing AES-256-GCM `iv.tag.ciphertext` format and the unchanged 32-byte base64 `TOKEN_ENCRYPTION_KEY`. Refresh-token rotation is saved; when a provider omits a replacement, the existing refresh token is preserved. Refresh revocation marks the account `reconnect_required`. The settings page reports provider-returned account status and provides tenant-scoped disconnect and default-destination controls. Disconnect and account deletion remove local credentials/metadata but do not revoke the provider's separate authorization grant; customers must remove Tlotlang from the provider account's security settings to revoke it.
+
+The old unpersisted `/api/uploads/direct-session` endpoint has been retired so it cannot issue Dropbox access tokens outside a persisted upload job. The Worker upload path creates tenant-scoped D1 upload jobs, encrypts resumable capability/session state, and exposes authenticated `session`, `progress`, `complete`, `verify`, and `cancel` actions. The Pages frontend sends only JSON metadata to the Worker; file chunks are sent directly from the browser to the selected provider. Google uses resumable PUT chunks; OneDrive uses 10 MiB fragments (multiples of 320 KiB and below its 60 MiB per-request maximum) without an OAuth bearer token on upload-session requests; Dropbox uses 8 MiB upload-session chunks. The Worker verifies provider-reported file ID, name, and size before saving the media record, and stores provider integrity metadata when available (Google MD5, OneDrive hashes, or Dropbox content hash). The SHA-256 checksum is calculated in the browser; provider APIs do not expose a matching SHA-256 for all three providers, so it is clearly separate from provider-reported integrity data.
+
+Dropbox's authenticated upload-session request returns its OAuth access token only when needed; refresh tokens and app secrets stay server-side. The token is held in the upload function's browser memory only, never persisted or logged, and is not restricted to one file: a compromised browser can use it within the Dropbox app's granted permissions and App Folder boundary. Configure the Dropbox app as **App Folder** and grant only the needed account-info, content-write, and metadata-read scopes. A preliminary CORS OPTIONS probe accepted a browser-style preflight for the upload-session start endpoint; this is not a real browser upload test. Google Drive and OneDrive browser CORS have not been verified. No live upload or provider account test was performed, so none of these direct uploads are yet production-verified.
+
+Upload progress reflects browser byte transfer while a chunk is in flight and is persisted only after provider responses confirm accepted chunks. After refresh, users must reselect the exact original file; the app checks its name, size, and locally computed checksum before resuming when the provider session remains valid. Browsers cannot guarantee background uploads. Cancellation stops the active browser request and marks the D1 job cancelled; some provider-side sessions may remain until their provider expiry. OneDrive and Dropbox issue provider download URLs; Google Drive uses its `webContentLink`, which may require the user's Google session and has no expiry exposed by the API. Preview/download behavior must be validated in real browsers.
+
+Media removal distinguishes removing only Nimbus/Tlotlang metadata (provider file remains untouched) from provider deletion plus metadata removal. Provider deletion is destructive and requires a separate confirmation. Worker `/api/media/:id/content` and `/download` never proxy content; they return `410` and clients use provider-issued links instead.
+
+All OAuth callback URIs must be registered exactly with their providers and use the same Pages application origin:
+
+- `https://<your-pages-host>/api/oauth/google/callback`
+- `https://<your-pages-host>/api/oauth/onedrive/callback`
+- `https://<your-pages-host>/api/oauth/dropbox/callback`
+
+Set the corresponding `*_CLIENT_ID`, `*_CLIENT_SECRET`, and `*_REDIRECT_URI` Worker variables/secrets from the Cloudflare configuration table. Use Worker secrets for client secrets and `TOKEN_ENCRYPTION_KEY`; never place them in source, frontend variables, or browser storage. Local OAuth can use `http://localhost` callback URLs. `APP_BASE_URL` controls the post-consent redirect. Do not set real values in this repository.
+
+The Worker stores account, upload-job, session-capability, and media metadata only. It never accepts or forwards media bytes and does not use D1, Worker memory, Pages, or R2 for customer media. The Express provider and upload implementation remains intact as a fallback; its existing upload route still proxies file data and should not be used where browser-to-provider direct transfer is required.
+
+Cloudflare documents a [10 ms CPU limit per request on the Workers Free plan](https://developers.cloudflare.com/workers/platform/limits/). The Stage 3 authentication code uses PBKDF2-SHA-256 with 600,000 iterations for new password hashes and verifies legacy Scrypt hashes (N=16,384, r=8, p=1, 64-byte output, 32 MiB max memory). A local Node benchmark measured 509–609 ms PBKDF2 wall time and about 605 ms for legacy Scrypt verification; those figures are not Cloudflare CPU or memory measurements and do not establish compatibility. A remote Worker measurement could not be run because this environment has no Cloudflare credentials. Do not reduce the work factor based on local timings; actual Free Worker CPU/memory profiling is a production blocker.
+
+The Worker does not require Resend or another paid provider. Without an `EMAIL_DELIVERY` Service Binding, health reports email as unavailable; email/password registration and email-link recovery return an explicit `503` and create no account/recovery token. Recovery codes do not depend on email, but must be generated and saved before account access is lost. If email delivery is configured, the binding must accept `POST https://email-delivery/send` with JSON fields `to`, `subject`, and `html`, and return a successful HTTP status. No email sender is included or claimed to work by default.
+
+### Local backup and restore rehearsal
+
+The Cloudflare Free account does not provide an independent off-site backup in this repository. D1 Time Travel is useful for short-window recovery, but it is not an independent backup. Run the disposable local export/restore rehearsal as part of `npm run test:cloudflare`; it uses temporary local D1 databases, confirms exact preservation of encrypted provider-token ciphertext, and runs a foreign-key check. It never uses remote D1.
+
+For a future, explicitly approved production backup, use a restricted local directory and encrypt the exported SQL before transferring or retaining it. The SQL contains personal metadata and encrypted provider credentials:
+
+```sh
+umask 077
+mkdir -p "$HOME/private-d1-backups"
+npx wrangler d1 export tlotlang-private-cloud --config wrangler.worker.jsonc --remote --output "$HOME/private-d1-backups/tlotlang-backup.sql"
+```
+
+Encrypt the SQL with an organization-controlled, separately backed-up key (for example, `age` with an offline recipient), verify the encrypted backup by restoring a copy to a disposable database, and remove the plaintext copy using the organization's secure-media handling procedure. Never store the D1 export and its decryption key together. Preserve the existing `TOKEN_ENCRYPTION_KEY` separately and unchanged: restoring encrypted provider-token ciphertext without that exact key makes the saved provider credentials unusable. Account deletion removes live D1 rows but does not remove historical backups; document a retention window and expire backups accordingly. Do not run a remote export or restore until an operator has approved the environment and destination.
+
+### SQLite-to-D1 import safety
+
+[`scripts/import-sqlite-to-d1.mjs`](/workspaces/Space-Issue/scripts/import-sqlite-to-d1.mjs) is a repeatable **local-only** importer. It requires an explicit SQLite source and isolated Wrangler persistence directory, reads the source in read-only mode, preflights target key conflicts and duplicate active upload checksums, inserts missing rows without overwriting existing rows, and verifies the result. A duplicate active checksum aborts before target writes; review and reconcile only a disposable source copy before retrying. It migrates stable users, Google identity mappings, verification/reset token hashes, sessions, storage accounts, batches, jobs, and media. It deliberately omits transient Google and storage OAuth states; users must restart those authorization flows.
+
+Before any future import, make a consistent disposable SQLite backup and test it first. For legacy single-owner databases, the existing Express startup migration assigns unowned account/media rows to the configured legacy owner and removes unowned sessions/OAuth state. The importer refuses missing ownership and foreign-key violations; it does not infer owners or alter the SQLite source. Use the existing migration only on a disposable copy with `OWNER_EMAIL` and `OWNER_PASSWORD_HASH` configured.
+
+Before applying the direct-upload migration to any D1 database that may already contain upload jobs, run this read-only preflight and require a result of `0`. Do not automatically delete or merge conflicting jobs:
+
+`npm run d1:migrate:local` runs the equivalent check against its local D1 database before applying migrations. A conflict aborts before Wrangler migration execution; inspect and reconcile only a disposable copy. For any future remote migration, run the read-only query below after the migration is separately approved.
+
+```sql
+SELECT COUNT(*) AS duplicate_active_groups
+FROM (
+  SELECT user_id, checksum
+  FROM upload_jobs
+  WHERE status IN ('Preparing', 'Uploading', 'Verifying')
+  GROUP BY user_id, checksum
+  HAVING COUNT(*) > 1
+);
+```
+
+The importer copies existing user, account, job, and media IDs, password hashes, session/token hashes, and `accounts.token_data` byte-for-byte. It does not decrypt provider credentials. Future provider support must use the exact same 32-byte base64 `TOKEN_ENCRYPTION_KEY` used to encrypt those AES-256-GCM values; changing or losing that key makes them unusable. No production SQLite database was imported, and this importer cannot target remote D1.
+
+Example using a disposable source copy and a separate local D1 directory:
+
+```sh
+npx wrangler d1 migrations apply tlotlang-private-cloud --config wrangler.worker.jsonc --local --persist-to /tmp/tlotlang-auth-import
+node scripts/import-sqlite-to-d1.mjs --source /path/to/disposable-copy.sqlite --persist-to /tmp/tlotlang-auth-import
+```
+
+Never use real credentials in examples or commit secret values. Use Cloudflare secret commands or the dashboard for secrets. Do not deploy the placeholder D1 ID.
 
 ## Commands
 
 ```sh
 npm run dev       # API and web client
+npm run dev:cloudflare # Local-only Worker on port 8788
 npm run build     # Type-check and production client build
 npm run lint
 npm test          # Isolated API authentication/allocation tests
+npm run test:cloudflare # Worker auth, D1 integrity, and disposable importer tests
 npm start         # Production API and built client
 ```

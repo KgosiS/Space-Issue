@@ -23,6 +23,8 @@ dist-ssr
 *.sln
 *.sw?
 data/
+.wrangler/
 .env
 .env.*
 !.env.example
+.dev.vars

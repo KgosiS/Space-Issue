@@ -1,0 +1,97 @@
+.default-destination {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 12px;
+  padding: 14px 16px;
+  border: 1px solid #e6e8ee;
+  border-radius: 11px;
+  background: #fff;
+}
+
+.default-destination > div {
+  display: grid;
+  gap: 5px;
+}
+
+.default-destination strong {
+  color: #41485a;
+  font-size: 10px;
+}
+
+.default-destination span {
+  color: #9299a7;
+  font-size: 9px;
+  line-height: 1.45;
+}
+
+.default-destination select {
+  min-width: 220px;
+  max-width: 42%;
+  min-height: 34px;
+  padding: 0 9px;
+  border: 1px solid #e3e5eb;
+  border-radius: 7px;
+  background: #fff;
+  color: #636b7c;
+  font-size: 9px;
+}
+
+.provider-account-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 7px;
+  margin-top: 12px;
+}
+
+.provider-account-actions .secondary-button {
+  min-height: 30px;
+  font-size: 9px;
+}
+
+.provider-account-actions .disconnect-button {
+  color: #985d4f;
+}
+
+.media-delete-actions {
+  display: grid;
+  gap: 7px;
+  padding: 10px 14px;
+  border-bottom: 1px solid #eceef2;
+}
+
+.media-delete-actions .secondary-button {
+  width: 100%;
+  min-height: 34px;
+  font-size: 9px;
+}
+
+.preview-error {
+  max-width: 90%;
+  color: #985d4f;
+  font-size: 9px;
+  line-height: 1.4;
+  text-align: center;
+}
+
+@media (max-width: 760px) {
+  .default-destination {
+    align-items: stretch;
+    flex-direction: column;
+    padding: 12px;
+  }
+
+  .default-destination select {
+    width: 100%;
+    max-width: none;
+  }
+
+  .provider-account-actions {
+    justify-content: stretch;
+  }
+
+  .provider-account-actions .secondary-button {
+    flex: 1;
+  }
+}

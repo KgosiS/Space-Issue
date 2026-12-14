@@ -1,0 +1,10 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "tlotlang-stage68-profile-20261214-1014",
+  "main": "cloudflare/profile-worker.js",
+  "compatibility_date": "2026-12-13",
+  "workers_dev": true,
+  "observability": {
+    "enabled": false
+  }
+}

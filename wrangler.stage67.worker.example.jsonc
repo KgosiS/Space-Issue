@@ -1,0 +1,18 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "tlotlang-stage67-test-worker-replace-with-unique-suffix",
+  "main": "cloudflare/worker.js",
+  "compatibility_date": "2026-12-13",
+  "workers_dev": true,
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "tlotlang-stage67-test-db-replace-with-unique-suffix",
+      "database_id": "REPLACE_WITH_NEW_DISPOSABLE_TEST_DATABASE_ID",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "triggers": {
+    "crons": ["37 3 * * *"]
+  }
+}
