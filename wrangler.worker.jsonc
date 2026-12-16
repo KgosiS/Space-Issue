@@ -7,14 +7,16 @@
   "vars": {
     "AUTH_MODE": "google-only-beta",
     "APP_BASE_URL": "https://tlotlang-private-cloud-pages.pages.dev",
+    "GOOGLE_AUTH_CLIENT_ID": "251387356778-46d79vu68bai0q7pul98mqam5km9kktj.apps.googleusercontent.com",
     "GOOGLE_AUTH_REDIRECT_URI": "https://tlotlang-private-cloud-pages.pages.dev/api/auth/google/callback",
+    "GOOGLE_CLIENT_ID": "251387356778-46d79vu68bai0q7pul98mqam5km9kktj.apps.googleusercontent.com",
     "GOOGLE_REDIRECT_URI": "https://tlotlang-private-cloud-pages.pages.dev/api/oauth/google/callback"
   },
   "d1_databases": [
     {
       "binding": "DB",
       "database_name": "tlotlang-private-cloud",
-      "database_id": "00000000-0000-0000-0000-000000000000",
+      "database_id": "45ec00b7-6908-4853-b211-066ded07da74",
       "migrations_dir": "migrations"
     }
   ],
