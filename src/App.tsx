@@ -15,12 +15,14 @@ type Account = {
   id: string; provider: string; providerName: string; email: string; displayName?: string
   storageTotal: number | null; storageUsed: number | null; storageAvailable: number | null
   lastSyncedAt: number | null; status: string; figuresVerified: boolean
+  filesSyncStatus?: string; filesSyncedAt?: number | null; filesSyncError?: string | null
 }
 type Media = {
   id: string; filename: string; mimeType: string; size: number; checksum: string
   provider: string; accountId: string; accountEmail: string; providerFileId: string
   folder: string; uploadedAt: number; verificationStatus: string
   providerChecksum?: string | null; providerChecksumType?: string | null
+  isIndexed?: boolean
 }
 const storageErrorMessages: Record<string, string> = {
   invalid_state: 'The storage connection expired or could not be validated. Please try again.',
@@ -165,6 +167,7 @@ export default function App() {
   const [search, setSearch] = useState('')
   const [providerFilter, setProviderFilter] = useState('all')
   const [typeFilter, setTypeFilter] = useState('all')
+  const [folderFilter, setFolderFilter] = useState('all')
   const [uploadOpen, setUploadOpen] = useState(false)
   const [pendingFiles, setPendingFiles] = useState<PendingFile[]>([])
   const [plan, setPlan] = useState<PlannedJob[]>([])
@@ -227,6 +230,7 @@ export default function App() {
     if (!authenticated) return
     const events = new EventSource('/api/events')
     const reload = () => { void loadData().catch(cause => setError(cause.message)) }
+    void request('/api/accounts/sync', csrfToken, { method: 'POST' }).then(reload).catch(cause => setError(cause.message))
     for (const event of ['state', 'batch']) events.addEventListener(event, reload)
     events.addEventListener('job', event => {
       const update = JSON.parse((event as MessageEvent).data) as Partial<Job> & { id: string }
@@ -252,15 +256,17 @@ export default function App() {
   const accounts = data?.accounts ?? []
   const providers = data?.providers ?? health?.providers ?? []
   const media = data?.media ?? EMPTY_MEDIA
+  const libraryFolders = useMemo(() => [...new Set(media.map(item => item.folder).filter(folder => folder && folder !== '/'))].sort(), [media])
   const jobs = data?.jobs ?? EMPTY_JOBS
   const connectedAccounts = accounts.filter(account => account.status === 'connected')
   const filteredMedia = useMemo(() => media.filter(item => {
     const matchSearch = `${item.filename} ${item.accountEmail} ${item.folder}`.toLowerCase().includes(search.toLowerCase())
     const matchProvider = providerFilter === 'all' || item.provider === providerFilter
+    const matchFolder = folderFilter === 'all' || item.folder === folderFilter || item.folder.startsWith(`${folderFilter}/`)
     const kind = fileKind(item.mimeType).toLowerCase()
     const matchType = typeFilter === 'all' || kind === typeFilter
-    return matchSearch && matchProvider && matchType
-  }), [media, search, providerFilter, typeFilter])
+    return matchSearch && matchProvider && matchFolder && matchType
+  }), [media, search, providerFilter, folderFilter, typeFilter])
   const totalUsed = connectedAccounts.filter(account => account.figuresVerified).reduce((sum, account) => sum + (account.storageUsed ?? 0), 0)
   const totalAvailable = connectedAccounts.filter(account => account.figuresVerified).reduce((sum, account) => sum + (account.storageAvailable ?? 0), 0)
   const completeStorageTotals = connectedAccounts.length > 0 && connectedAccounts.every(account =>
@@ -910,13 +916,13 @@ export default function App() {
             <div className="metrics">
               <Metric icon={<HardDrive size={19} />} label="Used storage" value={completeStorageTotals ? formatBytes(totalUsed) : 'Unavailable'} note={completeStorageTotals ? 'Verified provider usage' : 'Sync all connected accounts'} />
               <Metric icon={<Cloud size={19} />} label="Available" value={completeStorageTotals ? formatBytes(totalAvailable) : 'Unavailable'} note={completeStorageTotals ? 'Across synced accounts' : 'Quota is not fully available'} />
-              <Metric icon={<ImageIcon size={19} />} label="Photos" value={String(media.filter(file => fileKind(file.mimeType) === 'Photo').length)} note="Verified files in library" />
-              <Metric icon={<FileVideo size={19} />} label="Videos" value={String(media.filter(file => fileKind(file.mimeType) === 'Video').length)} note="Verified files in library" />
-              <Metric icon={<Archive size={19} />} label="Verified files" value={String(media.length)} note="Indexed originals" />
+              <Metric icon={<ImageIcon size={19} />} label="Photos" value={String(media.filter(file => fileKind(file.mimeType) === 'Photo').length)} note="Files in connected accounts" />
+              <Metric icon={<FileVideo size={19} />} label="Videos" value={String(media.filter(file => fileKind(file.mimeType) === 'Video').length)} note="Files in connected accounts" />
+              <Metric icon={<Archive size={19} />} label="Library files" value={String(media.length)} note="Uploaded and indexed originals" />
             </div>
             <div className="dashboard-grid">
               <section className="panel recent-panel">
-                <div className="panel-heading"><div><h2>Recent uploads</h2><p>Only files verified in a connected provider appear here.</p></div><button className="text-button" onClick={() => setPage('Library')}>Browse library <ChevronRight size={14} /></button></div>
+                <div className="panel-heading"><div><h2>Recent files</h2><p>Uploads and supported photos/videos indexed from connected providers.</p></div><button className="text-button" onClick={() => setPage('Library')}>Browse library <ChevronRight size={14} /></button></div>
                 <MediaTable media={media.slice(0, 8)} onSelect={setSelectedMedia} onDownload={download} />
                 {!media.length && <EmptyState title="No verified files yet" description="Connect a storage account, then upload an original file. Unverified or demo data is never shown." />}
               </section>
@@ -938,8 +944,9 @@ export default function App() {
             <div className="library-toolbar">
               <label className="search-field"><Search size={16} /><input value={search} onChange={event => setSearch(event.target.value)} placeholder="Search filename, account, folder" /></label>
               <select value={providerFilter} onChange={event => setProviderFilter(event.target.value)}><option value="all">All providers</option>{providers.map(provider => <option value={provider.id} key={provider.id}>{provider.name}</option>)}</select>
+              <select value={folderFilter} onChange={event => setFolderFilter(event.target.value)}><option value="all">All folders</option>{libraryFolders.map(folder => <option value={folder} key={folder}>{folder}</option>)}</select>
               <select value={typeFilter} onChange={event => setTypeFilter(event.target.value)}><option value="all">All file types</option><option value="photo">Photos</option><option value="video">Videos</option></select>
-              <span>{filteredMedia.length} verified files</span>
+              <span>{filteredMedia.length} files</span>
             </div>
             <section className="panel"><MediaTable media={filteredMedia} onSelect={setSelectedMedia} onDownload={download} />{!filteredMedia.length && <EmptyState title="No matching files" description={media.length ? 'Try different search terms or filters.' : 'Verified files from connected accounts will appear here.'} />}</section>
           </>}
@@ -1031,22 +1038,32 @@ function EmptyState({ title, description }: { title: string; description: string
 }
 
 function AccountRow({ account }: { account: Account }) {
+  const fileSyncNote = account.filesSyncStatus === 'indexing'
+    ? 'Indexing provider folders…'
+    : account.filesSyncStatus === 'permission_required'
+      ? 'Reconnect to approve file access'
+      : account.filesSyncStatus === 'error'
+        ? account.filesSyncError ?? 'File index sync failed'
+        : account.filesSyncStatus === 'complete'
+          ? `Files synced ${dateTime(account.filesSyncedAt)}`
+          : 'File indexing will start shortly'
   return <article className="account-row">
     <ProviderIcon provider={account.provider} />
     <div className="account-name"><strong>{account.providerName}</strong><span>{account.email}</span></div>
     <div className="account-usage"><strong>{formatBytes(account.storageUsed)}</strong><span>{account.figuresVerified ? `used · ${formatBytes(account.storageAvailable)} free` : account.lastSyncedAt ? 'Last synced values · stale' : 'Quota unavailable'}</span></div>
     <span className={`verified-tag ${account.figuresVerified ? '' : 'stale'}`}><CheckCircle2 size={13} />{account.figuresVerified ? 'Verified' : 'Sync needed'}</span>
+    <small className="file-sync-status" title={account.filesSyncError ?? undefined}>{fileSyncNote}</small>
   </article>
 }
 
 function MediaTable({ media, onSelect, onDownload }: { media: Media[]; onSelect: (item: Media) => void; onDownload: (item: Media) => void }) {
   if (!media.length) return null
-  return <div className="table-scroll"><table><thead><tr><th>Original file</th><th>Exact storage location</th><th>Uploaded</th><th>Size</th><th>Verification</th><th></th></tr></thead><tbody>
+  return <div className="table-scroll"><table><thead><tr><th>Original file</th><th>Exact storage location</th><th>Modified / uploaded</th><th>Size</th><th>Library status</th><th></th></tr></thead><tbody>
     {media.map(item => <tr key={item.id}>
       <td><button className="filename-button" onClick={() => onSelect(item)}><span className="file-icon">{fileKind(item.mimeType) === 'Video' ? <FileVideo size={17} /> : <FileImage size={17} />}</span><span><strong>{item.filename}</strong><small>{item.mimeType || 'Unknown format'}</small></span></button></td>
       <td><span className="location-cell"><ProviderIcon provider={item.provider} /><span><strong>{item.provider}</strong><small>{item.accountEmail} · {item.folder}</small></span></span></td>
       <td>{dateTime(item.uploadedAt)}</td><td>{formatBytes(item.size)}</td>
-      <td><span className="verified-tag"><CheckCircle2 size={13} />Verified</span></td>
+      <td><span className="verified-tag"><CheckCircle2 size={13} />{item.isIndexed ? 'Indexed' : 'Verified'}</span></td>
       <td><button className="icon-button" aria-label={`Download ${item.filename}`} onClick={() => onDownload(item)}><Download size={16} /></button></td>
     </tr>)}
   </tbody></table></div>
@@ -1217,12 +1234,13 @@ function MediaDetails({ item, directUploadsEnabled, onClose, onDownload, onDelet
         {directUploadsEnabled && previewError && <p className="preview-error">{previewError}</p>}
         <button className="primary-button" onClick={onDownload}><Download size={15} /> Download original</button>
       </div>
-      {directUploadsEnabled && <div className="media-delete-actions">
+      {directUploadsEnabled && !item.isIndexed && <div className="media-delete-actions">
         <button className="secondary-button" onClick={() => onDelete(item, false)}>Remove Tlotlang metadata only</button>
         <button className="secondary-button disconnect-button" onClick={() => onDelete(item, true)}>Delete file from {item.provider}</button>
       </div>}
-      <section className="detail-section"><h3>{item.filename}</h3><span className="verified-tag"><CheckCircle2 size={13} />Provider file ID, name and size verified</span>
-        <dl><dt>Original filename</dt><dd>{item.filename}</dd><dt>File type</dt><dd>{item.mimeType}</dd><dt>File size</dt><dd>{formatBytes(item.size)}</dd><dt>Date uploaded</dt><dd>{dateTime(item.uploadedAt)}</dd><dt>Internal file ID</dt><dd>{item.id}</dd><dt>Browser SHA-256</dt><dd className="break-all">{item.checksum}</dd><dt>Provider integrity</dt><dd className="break-all">{item.providerChecksum ? `${item.providerChecksumType}: ${item.providerChecksum}` : 'Not provided by provider'}</dd></dl>
+      {item.isIndexed && <p className="notice">This item is indexed from your provider. Its file remains in that provider account.</p>}
+      <section className="detail-section"><h3>{item.filename}</h3><span className="verified-tag"><CheckCircle2 size={13} />{item.isIndexed ? 'Provider metadata indexed' : 'Provider file ID, name and size verified'}</span>
+        <dl><dt>Original filename</dt><dd>{item.filename}</dd><dt>File type</dt><dd>{item.mimeType}</dd><dt>File size</dt><dd>{formatBytes(item.size)}</dd><dt>{item.isIndexed ? 'Date modified' : 'Date uploaded'}</dt><dd>{dateTime(item.uploadedAt)}</dd><dt>Internal file ID</dt><dd>{item.id}</dd><dt>Browser SHA-256</dt><dd className="break-all">{item.checksum || 'Not calculated for indexed files'}</dd><dt>Provider integrity</dt><dd className="break-all">{item.providerChecksum ? `${item.providerChecksumType}: ${item.providerChecksum}` : 'Not provided by provider'}</dd></dl>
       </section>
       <section className="detail-section"><h3>Storage location</h3><dl><dt>Provider</dt><dd>{item.provider}</dd><dt>Connected account</dt><dd>{item.accountEmail}</dd><dt>Folder / path</dt><dd>{item.folder || '/'}</dd><dt>Provider file ID</dt><dd className="break-all">{item.providerFileId}</dd><dt>Verification</dt><dd>{item.verificationStatus}</dd></dl></section>
     </aside>

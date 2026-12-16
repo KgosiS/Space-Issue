@@ -10,6 +10,7 @@ const migrationPaths = [
   new URL('../migrations/0003_provider_preferences.sql', import.meta.url),
   new URL('../migrations/0004_direct_upload_sessions.sql', import.meta.url),
   new URL('../migrations/0005_password_recovery_codes.sql', import.meta.url),
+  new URL('../migrations/0006_provider_file_index.sql', import.meta.url),
 ]
 
 class LocalStatement {

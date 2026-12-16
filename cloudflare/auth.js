@@ -578,15 +578,31 @@ async function logout(request, env) {
   return appendCookie(response, clearCookie('nimbus_session', request))
 }
 
+function indexedFolderPath(file, folderRows) {
+  if (file.provider !== 'google') return file.folderPath || '/'
+  const segments = []
+  const visited = new Set()
+  let folderId = file.folderId
+  while (folderId && segments.length < 32 && !visited.has(folderId)) {
+    visited.add(folderId)
+    const folder = folderRows.get(`${file.accountId}:${folderId}`)
+    if (!folder) break
+    segments.unshift(folder.filename)
+    folderId = folder.folderId
+  }
+  return segments.length ? `/${segments.join('/')}` : '/'
+}
+
 async function bootstrap(request, env) {
   const auth = await authenticate(request, env)
   if (auth.response) return auth.response
   const userId = auth.user.id
-  const [accounts, media, jobs, preference] = await Promise.all([
+  const [accounts, media, providerFiles, jobs, preference] = await Promise.all([
     env.DB.prepare(`
       SELECT id, provider, email, display_name AS displayName, storage_total AS storageTotal,
         storage_used AS storageUsed, storage_available AS storageAvailable,
-        last_synced_at AS lastSyncedAt, status
+        last_synced_at AS lastSyncedAt, files_sync_status AS filesSyncStatus,
+        files_synced_at AS filesSyncedAt, files_sync_error AS filesSyncError, status
       FROM accounts WHERE user_id=? ORDER BY provider, email
     `).bind(userId).all(),
     env.DB.prepare(`
@@ -599,6 +615,18 @@ async function bootstrap(request, env) {
         accounts.email AS accountEmail
       FROM media JOIN accounts ON accounts.id=media.account_id AND accounts.user_id=media.user_id
       WHERE media.user_id=? ORDER BY media.uploaded_at DESC
+    `).bind(userId).all(),
+    env.DB.prepare(`
+      SELECT provider_files.id, provider_files.account_id AS accountId, provider_files.provider,
+        provider_files.provider_file_id AS providerFileId,
+        name AS filename, mime_type AS mimeType, file_size AS size, folder_id AS folderId,
+        folder_path AS folderPath, provider_checksum AS providerChecksum,
+        provider_checksum_type AS providerChecksumType, modified_at AS modifiedAt,
+        is_folder AS isFolder, indexed_at AS indexedAt, accounts.email AS accountEmail
+      FROM provider_files
+      JOIN accounts ON accounts.id=provider_files.account_id AND accounts.user_id=provider_files.user_id
+      WHERE provider_files.user_id=? AND provider_files.is_deleted=0
+      ORDER BY provider_files.modified_at DESC
     `).bind(userId).all(),
     env.DB.prepare(`
       SELECT jobs.id, jobs.batch_id AS batchId, jobs.filename, jobs.mime_type AS mimeType,
@@ -618,13 +646,38 @@ async function bootstrap(request, env) {
       WHERE preferences.user_id=?
     `).bind(userId).first(),
   ])
+  const folders = new Map(providerFiles.results
+    .filter(file => file.isFolder)
+    .map(file => [`${file.accountId}:${file.providerFileId}`, file]))
+  const uploadedFileKeys = new Set(media.results.map(file => `${file.accountId}:${file.providerFileId}`))
+  const indexedMedia = providerFiles.results
+    .filter(file => !file.isFolder && !uploadedFileKeys.has(`${file.accountId}:${file.providerFileId}`))
+    .map(file => ({
+      id: file.id,
+      filename: file.filename,
+      mimeType: file.mimeType,
+      size: file.size,
+      checksum: '',
+      provider: file.provider,
+      accountId: file.accountId,
+      accountEmail: file.accountEmail,
+      providerFileId: file.providerFileId,
+      folder: indexedFolderPath(file, folders),
+      uploadedAt: file.modifiedAt ?? file.indexedAt,
+      verificationStatus: 'indexed',
+      providerChecksum: file.providerChecksum,
+      providerChecksumType: file.providerChecksumType,
+      isIndexed: true,
+    }))
   return jsonResponse(200, {
     accounts: accounts.results.map(account => ({
       ...account,
       providerName: providerName(account.provider),
       figuresVerified: Boolean(account.lastSyncedAt) && account.status === 'connected',
     })),
-    media: media.results,
+    media: [...media.results, ...indexedMedia]
+      .map(file => ({ isIndexed: false, ...file }))
+      .sort((left, right) => right.uploadedAt - left.uploadedAt),
     jobs: jobs.results,
     providers: providerSummary(env),
     defaultUploadAccountId: preference?.defaultUploadAccountId ?? null,
@@ -759,6 +812,15 @@ async function* accountExportRows(env, userId) {
     FROM accounts WHERE user_id=? ORDER BY id
   `).bind(userId).all()
   for (const data of accounts.results) yield { type: 'storageAccount', data }
+
+  const providerFiles = await env.DB.prepare(`
+    SELECT provider, provider_file_id AS providerFileId, name, mime_type AS mimeType,
+      file_size AS fileSize, folder_id AS folderId, folder_path AS folderPath,
+      is_folder AS isFolder, modified_at AS modifiedAt, is_deleted AS isDeleted,
+      provider_checksum AS providerChecksum, provider_checksum_type AS providerChecksumType
+    FROM provider_files WHERE user_id=? ORDER BY account_id, provider_file_id
+  `).bind(userId).all()
+  for (const data of providerFiles.results) yield { type: 'providerFile', data }
 
   const preference = await env.DB.prepare(`
     SELECT default_account_id AS defaultUploadAccountId, updated_at AS updatedAt

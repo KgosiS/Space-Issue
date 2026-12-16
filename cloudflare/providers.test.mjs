@@ -13,6 +13,7 @@ const migrationPaths = [
   new URL('../migrations/0003_provider_preferences.sql', import.meta.url),
   new URL('../migrations/0004_direct_upload_sessions.sql', import.meta.url),
   new URL('../migrations/0005_password_recovery_codes.sql', import.meta.url),
+  new URL('../migrations/0006_provider_file_index.sql', import.meta.url),
 ]
 const encryptionBytes = Buffer.alloc(32, 0x37)
 const encryptionKey = encryptionBytes.toString('base64')
@@ -300,6 +301,12 @@ test('default destination is tenant-scoped, connected-only, persistent, and clea
 
   const bootstrap = await worker.fetch(makeRequest('/api/bootstrap', { session: sessions['user-a'] }), env)
   const data = await bootstrap.json()
+  assert.equal(database.prepare('SELECT folder_id FROM provider_files WHERE provider_file_id=?').get('google-photo').folder_id, 'google-folder')
+  assert.equal(database.prepare('SELECT is_folder FROM provider_files WHERE provider_file_id=?').get('google-folder').is_folder, 1)
+  assert.deepEqual(database.prepare('SELECT provider_file_id AS providerFileId, account_id AS accountId, folder_id AS folderId, is_folder AS isFolder FROM provider_files WHERE provider=? ORDER BY provider_file_id').all('google'), [
+    { providerFileId: 'google-folder', accountId: 'google-index', folderId: null, isFolder: 1 },
+    { providerFileId: 'google-photo', accountId: 'google-index', folderId: 'google-folder', isFolder: 0 },
+  ])
   assert.equal(data.defaultUploadAccountId, 'account-a2')
   assert.equal(data.accounts.length, 3)
   assert.equal(JSON.stringify(data).includes('access_token'), false)
@@ -352,4 +359,109 @@ test('local database enforces default-account ownership and deletion clears the 
   database.prepare('DELETE FROM accounts WHERE user_id=? AND id=?').run('user-a', 'account-a')
   assert.equal(database.prepare('SELECT default_account_id FROM user_preferences WHERE user_id=?').get('user-a').default_account_id, null)
   assert.equal(database.prepare('SELECT COUNT(*) AS count FROM accounts WHERE user_id=?').get('user-b').count, 1)
+})
+
+test('provider sync indexes media and provider folders incrementally without crossing tenant boundaries', async t => {
+  const { env, database, sessions } = await createFixture()
+  t.after(() => database.close())
+  const google = await addAccount(database, { id: 'google-index', provider: 'google', userId: 'user-a' })
+  const onedrive = await addAccount(database, { id: 'onedrive-index', provider: 'onedrive', userId: 'user-a' })
+  const dropbox = await addAccount(database, { id: 'dropbox-index', provider: 'dropbox', userId: 'user-a' })
+  await addAccount(database, { id: 'private-google-index', provider: 'google', userId: 'user-b' })
+
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async input => {
+    const url = new URL(String(input))
+    if (url.hostname === 'www.googleapis.com' && url.pathname.endsWith('/oauth2/v2/userinfo')) {
+      return Response.json({ id: 'google-subject', email: 'google@example.test', name: 'Google User' })
+    }
+    if (url.hostname === 'www.googleapis.com' && url.pathname.endsWith('/drive/v3/about')) {
+      return Response.json({ user: { displayName: 'Google User', emailAddress: 'google@example.test' }, storageQuota: { limit: '1000', usage: '250' } })
+    }
+    if (url.hostname === 'www.googleapis.com' && url.pathname.endsWith('/changes/startPageToken')) {
+      return Response.json({ startPageToken: 'google-start' })
+    }
+    if (url.hostname === 'www.googleapis.com' && url.pathname.endsWith('/drive/v3/files')) {
+      return Response.json({ files: [
+        { id: 'google-folder', name: 'Holiday', mimeType: 'application/vnd.google-apps.folder' },
+        { id: 'google-photo', name: 'beach.jpg', mimeType: 'image/jpeg', size: '1234', parents: ['google-folder'], modifiedTime: '2026-12-15T10:00:00Z' },
+        { id: 'google-document', name: 'notes.pdf', mimeType: 'application/pdf', size: '45' },
+      ] })
+    }
+    if (url.hostname === 'graph.microsoft.com' && url.pathname === '/v1.0/me') {
+      return Response.json({ id: 'onedrive-subject', displayName: 'Microsoft User', mail: 'onedrive@example.test' })
+    }
+    if (url.hostname === 'graph.microsoft.com' && url.pathname === '/v1.0/me/drive') {
+      return Response.json({ quota: { total: 2000, used: 400 } })
+    }
+    if (url.hostname === 'graph.microsoft.com' && url.pathname.endsWith('/drive/root/delta')) {
+      if (url.searchParams.get('token') === 'onedrive-next') return Response.json({ value: [] })
+      return Response.json({
+        value: [
+          { id: 'onedrive-folder', name: 'Trips', folder: { childCount: 1 }, parentReference: { path: '/drive/root:' } },
+          { id: 'onedrive-photo', name: 'lake.png', size: 2345, file: { mimeType: 'image/png' }, parentReference: { id: 'onedrive-folder', path: '/drive/root:/Trips' } },
+        ],
+        '@odata.deltaLink': 'https://graph.microsoft.com/v1.0/me/drive/root/delta?token=onedrive-next',
+      })
+    }
+    if (url.hostname === 'api.dropboxapi.com' && url.pathname.endsWith('/get_current_account')) {
+      return Response.json({ account_id: 'dropbox-subject', email: 'dropbox@example.test', name: { display_name: 'Dropbox User' } })
+    }
+    if (url.hostname === 'api.dropboxapi.com' && url.pathname.endsWith('/get_space_usage')) {
+      return Response.json({ used: 125, allocation: { '.tag': 'individual', allocated: 500 } })
+    }
+    if (url.hostname === 'api.dropboxapi.com' && url.pathname.endsWith('/files/list_folder')) {
+      return Response.json({
+        entries: [
+          { '.tag': 'folder', id: 'dropbox-folder', name: 'Family', path_display: '/Family' },
+          { '.tag': 'file', id: 'dropbox-photo', name: 'portrait.jpeg', path_display: '/Family/portrait.jpeg', size: 3456, server_modified: '2026-12-14T10:00:00Z' },
+          { '.tag': 'file', id: 'dropbox-document', name: 'notes.pdf', path_display: '/notes.pdf', size: 25 },
+        ],
+        cursor: 'dropbox-cursor',
+        has_more: false,
+      })
+    }
+    throw new Error(`Unexpected mocked provider request: ${url.href}`)
+  }
+  t.after(() => { globalThis.fetch = originalFetch })
+
+  const response = await worker.fetch(makeRequest('/api/accounts/sync', {
+    method: 'POST',
+    session: sessions['user-a'],
+  }), env)
+  assert.equal(response.status, 200)
+  const sync = await response.json()
+  assert.equal(sync.accounts.every(account => account.filesSyncStatus === 'complete'), true)
+
+  const bootstrap = await worker.fetch(makeRequest('/api/bootstrap', { session: sessions['user-a'] }), env)
+  const data = await bootstrap.json()
+  assert.deepEqual(
+    data.media.map(file => `${file.provider}:${file.filename}`).sort(),
+    ['dropbox:portrait.jpeg', 'google:beach.jpg', 'onedrive:lake.png'],
+  )
+  assert.equal(data.media.find(file => file.filename === 'beach.jpg').folder, '/Holiday', JSON.stringify(data.media))
+  assert.equal(data.media.find(file => file.filename === 'lake.png').folder, '/Trips')
+  assert.equal(data.media.find(file => file.filename === 'portrait.jpeg').folder, '/Family')
+  assert.ok(data.media.every(file => file.isIndexed))
+  assert.equal(database.prepare('SELECT COUNT(*) AS count FROM provider_files WHERE user_id=?').get('user-a').count, 6)
+  assert.equal(database.prepare('SELECT COUNT(*) AS count FROM provider_files WHERE user_id=?').get('user-b').count, 0)
+
+  const indexed = data.media.find(file => file.provider === 'onedrive')
+  const crossTenantLink = await worker.fetch(makeRequest(`/api/media/${indexed.id}/link`, {
+    session: sessions['user-b'],
+  }), env)
+  assert.equal(crossTenantLink.status, 404)
+  const deleteIndexed = await worker.fetch(makeRequest(`/api/media/${indexed.id}`, {
+    method: 'DELETE',
+    session: sessions['user-a'],
+    body: { deleteFromProvider: true },
+  }), env)
+  assert.equal(deleteIndexed.status, 409)
+
+  const googleCursor = JSON.parse(database.prepare('SELECT files_sync_cursor FROM accounts WHERE id=?').get(google.id).files_sync_cursor)
+  assert.deepEqual(googleCursor, { kind: 'google-changes', startToken: 'google-start' })
+  const onedriveCursor = JSON.parse(database.prepare('SELECT files_sync_cursor FROM accounts WHERE id=?').get(onedrive.id).files_sync_cursor)
+  assert.match(onedriveCursor.url, /token=onedrive-next/)
+  const dropboxCursor = JSON.parse(database.prepare('SELECT files_sync_cursor FROM accounts WHERE id=?').get(dropbox.id).files_sync_cursor)
+  assert.equal(dropboxCursor.cursor, 'dropbox-cursor')
 })

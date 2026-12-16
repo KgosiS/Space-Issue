@@ -10,6 +10,7 @@ const definitions = {
     tokenUrl: 'https://oauth2.googleapis.com/token',
     scopes: [
       'https://www.googleapis.com/auth/drive.file',
+      'https://www.googleapis.com/auth/drive.metadata.readonly',
       'https://www.googleapis.com/auth/drive.about.readonly',
       'https://www.googleapis.com/auth/userinfo.email',
     ],

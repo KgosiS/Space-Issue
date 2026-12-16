@@ -724,12 +724,24 @@ async function failUpload(request, env, jobId) {
 }
 
 async function getOwnedMedia(userId, mediaId, env) {
-  return env.DB.prepare(`
+  const uploaded = await env.DB.prepare(`
     SELECT media.*, accounts.provider AS account_provider, accounts.email AS account_email,
       accounts.status AS account_status, accounts.token_data, accounts.provider_user_id
     FROM media
     JOIN accounts ON accounts.id=media.account_id AND accounts.user_id=media.user_id
     WHERE media.user_id=? AND media.id=? AND media.verification_status='verified'
+  `).bind(userId, mediaId).first()
+  if (uploaded) return { ...uploaded, is_indexed: 0 }
+  return env.DB.prepare(`
+    SELECT provider_files.id, provider_files.user_id, provider_files.provider,
+      provider_files.account_id, provider_files.provider_file_id,
+      accounts.provider AS account_provider, accounts.email AS account_email,
+      accounts.status AS account_status, accounts.token_data, accounts.provider_user_id,
+      1 AS is_indexed
+    FROM provider_files
+    JOIN accounts ON accounts.id=provider_files.account_id AND accounts.user_id=provider_files.user_id
+    WHERE provider_files.user_id=? AND provider_files.id=?
+      AND provider_files.is_deleted=0 AND provider_files.is_folder=0
   `).bind(userId, mediaId).first()
 }
 
@@ -790,7 +802,7 @@ async function mediaLink(request, env, mediaId) {
   const auth = await authenticate(request, env)
   if (auth.response) return auth.response
   const media = await getOwnedMedia(auth.user.id, mediaId, env)
-  if (!media) return jsonResponse(404, { error: 'Verified file not found' })
+  if (!media) return jsonResponse(404, { error: 'Library file not found' })
   try {
     const link = await providerDownloadLink(media, env)
     return jsonResponse(200, link)
@@ -839,7 +851,10 @@ async function deleteMedia(request, env, mediaId) {
   const auth = await authenticateWrite(request, env)
   if (auth.response) return auth.response
   const media = await getOwnedMedia(auth.user.id, mediaId, env)
-  if (!media) return jsonResponse(404, { error: 'Verified file not found' })
+  if (!media) return jsonResponse(404, { error: 'Library file not found' })
+  if (media.is_indexed) {
+    return jsonResponse(409, { error: 'This file is indexed from its provider and cannot be removed through the upload library.' })
+  }
   const body = await parseJson(request)
   if (body?.deleteFromProvider === true) {
     try {

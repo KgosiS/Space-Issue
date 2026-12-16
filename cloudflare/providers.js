@@ -387,8 +387,248 @@ function publicAccount(account) {
     storageUsed: account.storage_used,
     storageAvailable: account.storage_available,
     lastSyncedAt: account.last_synced_at,
+    filesSyncStatus: account.files_sync_status ?? 'pending',
+    filesSyncedAt: account.files_synced_at ?? null,
+    filesSyncError: account.files_sync_error ?? null,
     status: account.status,
     figuresVerified: Boolean(account.last_synced_at) && account.status === 'connected',
+  }
+}
+
+function validProviderItem(item, provider) {
+  const isFolder = provider === 'google'
+    ? item.mimeType === 'application/vnd.google-apps.folder'
+    : provider === 'onedrive' ? Boolean(item.folder) : item['.tag'] === 'folder'
+  let mimeType = provider === 'google'
+    ? item.mimeType
+    : provider === 'onedrive' ? item.file?.mimeType : item.mime_type
+  const id = provider === 'dropbox' ? item.id ?? item.path_lower : item.id
+  if (typeof id !== 'string' || !id || id.length > 2048) return null
+  if (item.removed || item.deleted || item.trashed || item['.tag'] === 'deleted') {
+    return { id, deleted: true }
+  }
+  if (provider === 'dropbox' && !isFolder) {
+    const extension = item.name?.split('.').pop()?.toLowerCase()
+    mimeType = ({
+      heic: 'image/heic',
+      heif: 'image/heif',
+      jpg: 'image/jpeg',
+      jpeg: 'image/jpeg',
+      png: 'image/png',
+      mov: 'video/quicktime',
+      mp4: 'video/mp4',
+    })[extension] ?? ''
+  }
+  if (!isFolder && !(typeof mimeType === 'string' &&
+    (mimeType.startsWith('image/') || mimeType.startsWith('video/')))) return null
+  const size = isFolder ? 0 : Number(provider === 'onedrive' ? item.size : item.size ?? item.size_bytes ?? 0)
+  if (!Number.isSafeInteger(size) || size < 0) return null
+  let folderPath = '/'
+  let folderId = null
+  let checksum = null
+  let checksumType = null
+  let modifiedAt = null
+  if (provider === 'google') {
+    folderId = item.parents?.[0] ?? null
+    checksum = item.md5Checksum ?? null
+    checksumType = checksum ? 'md5' : null
+    modifiedAt = Date.parse(item.modifiedTime) || null
+  } else if (provider === 'onedrive') {
+    folderId = item.parentReference?.id ?? null
+    folderPath = item.parentReference?.path?.replace(/^.*root:/, '') || '/'
+    checksum = item.file?.hashes?.sha256Hash ?? item.file?.hashes?.sha1Hash ?? null
+    checksumType = item.file?.hashes?.sha256Hash ? 'sha256' : checksum ? 'sha1' : null
+    modifiedAt = Date.parse(item.lastModifiedDateTime) || null
+  } else {
+    const path = item.path_display ?? item.path_lower ?? '/'
+    folderPath = isFolder ? path : path.slice(0, Math.max(0, path.lastIndexOf('/'))) || '/'
+    checksum = item.content_hash ?? null
+    checksumType = checksum ? 'dropbox_content_hash' : null
+    modifiedAt = Date.parse(item.server_modified) || null
+  }
+  return {
+    id,
+    name: item.name,
+    mimeType: isFolder ? 'application/vnd.google-apps.folder' : mimeType,
+    size,
+    folderId,
+    folderPath: typeof folderPath === 'string' ? folderPath.slice(0, 2048) : '/',
+    checksum,
+    checksumType,
+    modifiedAt,
+    isFolder,
+  }
+}
+
+function decodeFileSyncCursor(cursor) {
+  if (!cursor) return null
+  try {
+    const value = JSON.parse(cursor)
+    return value && typeof value === 'object' ? value : null
+  } catch {
+    return null
+  }
+}
+
+async function fetchProviderFilePage(account, token) {
+  const authorization = { authorization: `Bearer ${token.access_token}` }
+  const cursor = decodeFileSyncCursor(account.files_sync_cursor)
+  if (account.provider === 'google') {
+    if (cursor?.kind === 'google-changes') {
+      const params = new URLSearchParams({
+        pageToken: cursor.pageToken ?? cursor.startToken,
+        fields: 'nextPageToken,newStartPageToken,changes(fileId,removed,file(id,name,mimeType,size,modifiedTime,md5Checksum,parents,trashed))',
+        pageSize: '1000',
+      })
+      const { body } = await providerJson(`https://www.googleapis.com/drive/v3/changes?${params}`, {
+        headers: authorization,
+      })
+      const next = body.nextPageToken
+        ? { kind: 'google-changes', startToken: cursor.startToken, pageToken: body.nextPageToken }
+        : { kind: 'google-changes', startToken: body.newStartPageToken ?? cursor.startToken }
+      return {
+        items: (body.changes ?? []).map(change => change.file
+          ? { ...change.file, removed: change.removed }
+          : { id: change.fileId, removed: true }),
+        cursor: JSON.stringify(next),
+        inProgress: Boolean(body.nextPageToken),
+      }
+    }
+
+    let startToken = cursor?.kind === 'google-initial' ? cursor.startToken : ''
+    if (!startToken) {
+      const { body } = await providerJson(
+        'https://www.googleapis.com/drive/v3/changes/startPageToken?fields=startPageToken',
+        { headers: authorization },
+      )
+      if (typeof body.startPageToken !== 'string') throw new ProviderError(502)
+      startToken = body.startPageToken
+    }
+    const params = new URLSearchParams({
+      q: "trashed=false and (mimeType='application/vnd.google-apps.folder' or mimeType contains 'image/' or mimeType contains 'video/')",
+      pageSize: '1000',
+      fields: 'nextPageToken,files(id,name,mimeType,size,modifiedTime,md5Checksum,parents,trashed)',
+      orderBy: 'folder,name',
+    })
+    if (cursor?.kind === 'google-initial' && cursor.pageToken) params.set('pageToken', cursor.pageToken)
+    const { body } = await providerJson(`https://www.googleapis.com/drive/v3/files?${params}`, {
+      headers: authorization,
+    })
+    const next = body.nextPageToken
+      ? { kind: 'google-initial', startToken, pageToken: body.nextPageToken }
+      : { kind: 'google-changes', startToken }
+    return {
+      items: body.files ?? [],
+      cursor: JSON.stringify(next),
+      inProgress: Boolean(body.nextPageToken),
+    }
+  }
+
+  if (account.provider === 'onedrive') {
+    const url = cursor?.kind === 'onedrive' && cursor.url
+      ? cursor.url
+      : 'https://graph.microsoft.com/v1.0/me/drive/root/delta?$select=id,name,size,file,folder,parentReference,lastModifiedDateTime,deleted'
+    const parsedUrl = new URL(url)
+    if (parsedUrl.protocol !== 'https:' || parsedUrl.hostname !== 'graph.microsoft.com' ||
+      !parsedUrl.pathname.includes('/drive/root/delta')) throw new ProviderError(502)
+    const { body } = await providerJson(parsedUrl.toString(), { headers: authorization })
+    const nextLink = body['@odata.nextLink']
+    const deltaLink = body['@odata.deltaLink']
+    const nextUrl = nextLink ?? deltaLink ?? null
+    return {
+      items: body.value ?? [],
+      cursor: nextUrl ? JSON.stringify({ kind: 'onedrive', url: nextUrl }) : null,
+      inProgress: Boolean(nextLink),
+    }
+  }
+
+  if (account.provider === 'dropbox') {
+    const endpoint = cursor?.kind === 'dropbox' && cursor.cursor
+      ? 'https://api.dropboxapi.com/2/files/list_folder/continue'
+      : 'https://api.dropboxapi.com/2/files/list_folder'
+    const body = cursor?.kind === 'dropbox' && cursor.cursor
+      ? { cursor: cursor.cursor }
+      : { path: '', recursive: true, include_deleted: true, include_mounted_folders: true, limit: 2000 }
+    const { body: result } = await providerJson(endpoint, {
+      method: 'POST',
+      headers: { ...authorization, 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    })
+    const nextCursor = typeof result.cursor === 'string' ? result.cursor : null
+    return {
+      items: result.entries ?? [],
+      cursor: nextCursor ? JSON.stringify({ kind: 'dropbox', cursor: nextCursor }) : null,
+      inProgress: result.has_more === true,
+    }
+  }
+  throw new ProviderError(400)
+}
+
+async function saveProviderFilePage(account, page, env) {
+  const statements = []
+  for (const rawItem of page.items) {
+    const item = validProviderItem(rawItem, account.provider)
+    if (!item) continue
+    if (item.deleted) {
+      statements.push(env.DB.prepare(`
+        UPDATE provider_files SET is_deleted=1, indexed_at=?
+        WHERE user_id=? AND account_id=? AND provider_file_id=?
+      `).bind(Date.now(), account.user_id, account.id, item.id))
+      continue
+    }
+    if (typeof item.name !== 'string' || !item.name || item.name.length > 1024 ||
+      typeof item.mimeType !== 'string' || item.mimeType.length > 255) continue
+    statements.push(env.DB.prepare(`
+      INSERT INTO provider_files(
+        id, user_id, account_id, provider, provider_file_id, name, mime_type,
+        file_size, folder_id, folder_path, provider_checksum, provider_checksum_type,
+        modified_at, is_folder, is_deleted, indexed_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+      ON CONFLICT(account_id, provider_file_id) DO UPDATE SET
+        name=excluded.name, mime_type=excluded.mime_type, file_size=excluded.file_size,
+        folder_id=excluded.folder_id, folder_path=excluded.folder_path,
+        provider_checksum=excluded.provider_checksum,
+        provider_checksum_type=excluded.provider_checksum_type,
+        modified_at=excluded.modified_at, is_folder=excluded.is_folder,
+        is_deleted=0, indexed_at=excluded.indexed_at
+    `).bind(
+      randomToken(16), account.user_id, account.id, account.provider, item.id,
+      item.name, item.mimeType, item.size, item.folderId, item.folderPath,
+      item.checksum, item.checksumType, item.modifiedAt, item.isFolder ? 1 : 0, Date.now(),
+    ))
+  }
+  for (let offset = 0; offset < statements.length; offset += 100) {
+    const group = statements.slice(offset, offset + 100)
+    if (typeof env.DB.batch === 'function') await env.DB.batch(group)
+    else for (const statement of group) await statement.run()
+  }
+  await env.DB.prepare(`
+    UPDATE accounts SET files_sync_cursor=?, files_sync_status=?, files_sync_error=NULL,
+      files_synced_at=? WHERE user_id=? AND id=?
+  `).bind(
+    page.cursor,
+    page.inProgress ? 'indexing' : 'complete',
+    Date.now(),
+    account.user_id,
+    account.id,
+  ).run()
+  return { indexed: statements.length, inProgress: page.inProgress }
+}
+
+async function syncProviderFiles(account, token, env) {
+  try {
+    const page = await fetchProviderFilePage(account, token)
+    return await saveProviderFilePage(account, page, env)
+  } catch (error) {
+    const needsPermission = error instanceof ProviderError && error.status === 403 && account.provider === 'google'
+    const message = needsPermission
+      ? 'Reconnect Google Drive and approve read access to existing files.'
+      : 'Could not sync file metadata from this provider. Reconnect the account if access has expired.'
+    await env.DB.prepare(`
+      UPDATE accounts SET files_sync_status=?, files_sync_error=?
+      WHERE user_id=? AND id=?
+    `).bind(needsPermission ? 'permission_required' : 'error', message, account.user_id, account.id).run()
+    throw error
   }
 }
 
@@ -403,6 +643,11 @@ async function syncAccounts(request, env) {
       const token = await refreshAccessToken(account, env)
       const profile = await providerProfile(account.provider, token)
       if (!validProfile(profile)) throw new ProviderError(502)
+      try {
+        await syncProviderFiles(account, token, env)
+      } catch (error) {
+        console.error('Provider file index sync failed', error instanceof ProviderError ? error.status : 'unknown')
+      }
       await env.DB.prepare(`
         UPDATE accounts SET email=?, display_name=?, storage_total=?, storage_used=?,
           storage_available=?, last_synced_at=?, status='connected'
@@ -411,6 +656,10 @@ async function syncAccounts(request, env) {
         profile.email, profile.displayName, profile.storageTotal, profile.storageUsed,
         profile.storageAvailable, Date.now(), auth.user.id, account.id,
       ).run()
+      const fileSyncState = await env.DB.prepare(`
+        SELECT files_sync_status, files_synced_at, files_sync_error
+        FROM accounts WHERE user_id=? AND id=?
+      `).bind(auth.user.id, account.id).first()
       return publicAccount({
         ...account,
         email: profile.email,
@@ -420,6 +669,9 @@ async function syncAccounts(request, env) {
         storage_available: profile.storageAvailable,
         last_synced_at: Date.now(),
         status: 'connected',
+        files_sync_status: fileSyncState?.files_sync_status ?? 'error',
+        files_synced_at: fileSyncState?.files_synced_at ?? null,
+        files_sync_error: fileSyncState?.files_sync_error ?? 'Could not sync file metadata from this provider.',
       })
     } catch (error) {
       const status = error instanceof ProviderError && (error.status === 401 || error.status === 403)
