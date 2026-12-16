@@ -16,6 +16,21 @@ const recoveryCodeLifetimeMs = 90 * 24 * 60 * 60 * 1000
 const googleStateLifetimeMs = 10 * 60 * 1000
 const recentAuthenticationLifetimeMs = 10 * 60 * 1000
 const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
+const inviteOnlyBetaEmails = new Set([
+  'ramatlotlogalaletsang@gmail.com',
+  'sebakokgosi@gmail.com',
+])
+const passwordAuthRoutes = new Set([
+  'POST /api/auth/register',
+  'POST /api/auth/verify-email',
+  'POST /api/auth/login',
+  'POST /api/auth/password/forgot',
+  'POST /api/auth/password/reset',
+  'POST /api/auth/password/recover',
+  'POST /api/auth/recovery-codes',
+])
+const passwordAuthDisabledMessage =
+  'Email/password registration, sign-in, and recovery are disabled during the invite-only Google beta.'
 
 export function jsonResponse(status, body, headers = {}) {
   return new Response(JSON.stringify(body), {
@@ -165,6 +180,41 @@ export async function requireCsrf(request, session) {
   return csrfValid(provided, session.csrf_token)
 }
 
+function betaAllowlistIsValid(value) {
+  if (typeof value !== 'string') return false
+  const configured = value.split(',').map(email => email.trim().toLowerCase())
+  const configuredSet = new Set(configured)
+  return configured.length === inviteOnlyBetaEmails.size &&
+    configuredSet.size === inviteOnlyBetaEmails.size &&
+    [...inviteOnlyBetaEmails].every(email => configuredSet.has(email))
+}
+
+function googleAuthCallbackIsValid(env, requestUrl) {
+  if (typeof env.GOOGLE_AUTH_REDIRECT_URI !== 'string') return false
+  try {
+    const callback = new URL(env.GOOGLE_AUTH_REDIRECT_URI)
+    const request = new URL(requestUrl)
+    const secureOrigin = callback.protocol === 'https:' ||
+      (callback.protocol === 'http:' && callback.hostname === 'localhost')
+    return secureOrigin &&
+      callback.origin === request.origin &&
+      callback.pathname === '/api/auth/google/callback' &&
+      callback.search === '' &&
+      callback.hash === ''
+  } catch {
+    return false
+  }
+}
+
+export function googleAuthConfigured(env, requestUrl) {
+  return typeof env?.GOOGLE_AUTH_CLIENT_ID === 'string' &&
+    env.GOOGLE_AUTH_CLIENT_ID.length > 0 &&
+    typeof env.GOOGLE_AUTH_CLIENT_SECRET === 'string' &&
+    env.GOOGLE_AUTH_CLIENT_SECRET.length > 0 &&
+    betaAllowlistIsValid(env.BETA_EMAIL_ALLOWLIST) &&
+    googleAuthCallbackIsValid(env, requestUrl)
+}
+
 async function getGoogleClaims(idToken, expectedNonce, clientId) {
   const parts = idToken.split('.')
   if (parts.length !== 3) throw new Error('Invalid Google identity token')
@@ -229,11 +279,10 @@ function redirectToApp(request, env, error) {
 }
 
 async function startGoogleAuth(request, env) {
-  const clientId = env.GOOGLE_AUTH_CLIENT_ID
-  const clientSecret = env.GOOGLE_AUTH_CLIENT_SECRET
-  if (typeof clientId !== 'string' || !clientId || typeof clientSecret !== 'string' || !clientSecret) {
-    return jsonResponse(503, { error: 'Google sign-in is not configured' })
+  if (!googleAuthConfigured(env, request.url)) {
+    return jsonResponse(503, { error: 'Invite-only Google sign-in is not configured' })
   }
+  const clientId = env.GOOGLE_AUTH_CLIENT_ID
 
   const state = randomToken()
   const nonce = randomToken()
@@ -243,7 +292,7 @@ async function startGoogleAuth(request, env) {
     INSERT INTO google_auth_states(state_hash, nonce, expires_at) VALUES (?, ?, ?)
   `).bind(await sha256Hex(state), nonce, now + googleStateLifetimeMs).run()
 
-  const callback = env.GOOGLE_AUTH_REDIRECT_URI || `${new URL(request.url).origin}/api/auth/google/callback`
+  const callback = env.GOOGLE_AUTH_REDIRECT_URI
   const authorization = new URL('https://accounts.google.com/o/oauth2/v2/auth')
   authorization.searchParams.set('client_id', clientId)
   authorization.searchParams.set('redirect_uri', callback)
@@ -280,14 +329,14 @@ async function completeGoogleAuth(request, env) {
     return responseWithClearedCookie(redirectToApp(request, env, 'google_cancelled'))
   }
 
-  const clientId = env.GOOGLE_AUTH_CLIENT_ID
-  const clientSecret = env.GOOGLE_AUTH_CLIENT_SECRET
-  if (!clientId || !clientSecret) {
+  if (!googleAuthConfigured(env, request.url)) {
     return responseWithClearedCookie(redirectToApp(request, env, 'google_failed'))
   }
 
   try {
-    const callback = env.GOOGLE_AUTH_REDIRECT_URI || `${url.origin}/api/auth/google/callback`
+    const clientId = env.GOOGLE_AUTH_CLIENT_ID
+    const clientSecret = env.GOOGLE_AUTH_CLIENT_SECRET
+    const callback = env.GOOGLE_AUTH_REDIRECT_URI
     const tokenResponse = await fetch('https://oauth2.googleapis.com/token', {
       method: 'POST',
       headers: { 'content-type': 'application/x-www-form-urlencoded' },
@@ -304,13 +353,16 @@ async function completeGoogleAuth(request, env) {
     const tokenBody = await tokenResponse.json()
     if (typeof tokenBody.id_token !== 'string') throw new Error('Google did not return an ID token')
     const claims = await getGoogleClaims(tokenBody.id_token, saved.nonce, clientId)
+    const email = claims.email.trim().toLowerCase()
+    if (!betaAllowlistIsValid(env.BETA_EMAIL_ALLOWLIST) || !inviteOnlyBetaEmails.has(email)) {
+      return responseWithClearedCookie(redirectToApp(request, env, 'beta_not_invited'))
+    }
     const subject = await env.DB.prepare(`
       SELECT user_id FROM authentication_accounts WHERE provider='google' AND provider_subject=?
     `).bind(claims.sub).first()
 
     let userId = subject?.user_id
     if (!userId) {
-      const email = claims.email.trim().toLowerCase()
       const existing = await env.DB.prepare('SELECT id FROM users WHERE email=?').bind(email).first()
       if (existing) {
         return responseWithClearedCookie(redirectToApp(request, env, 'google_account_exists'))
@@ -801,6 +853,9 @@ async function deleteAccount(request, env) {
 export async function handleAuthRequest(request, env) {
   const { pathname } = new URL(request.url)
   const route = `${request.method} ${pathname}`
+  if (env?.AUTH_MODE !== 'email-password' && passwordAuthRoutes.has(route)) {
+    return jsonResponse(403, { error: passwordAuthDisabledMessage })
+  }
   const handlers = {
     'POST /api/auth/register': async () => {
       const limited = await rateLimit(request, env, 5, 60 * 60 * 1000)

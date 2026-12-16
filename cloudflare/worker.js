@@ -1,4 +1,4 @@
-import { handleAuthRequest } from './auth.js'
+import { googleAuthConfigured, handleAuthRequest } from './auth.js'
 import { hasValidEncryptionKey } from './provider-crypto.js'
 import { providerSummary } from './provider-config.js'
 import { handleProviderRequest } from './providers.js'
@@ -56,7 +56,7 @@ async function handleRequest(request, env) {
       service: 'api',
       database: 'connected',
       emailConfigured: typeof env.EMAIL_DELIVERY?.fetch === 'function',
-      googleAuthConfigured: Boolean(env.GOOGLE_AUTH_CLIENT_ID && env.GOOGLE_AUTH_CLIENT_SECRET),
+      googleAuthConfigured: googleAuthConfigured(env, url.href),
       encryptionConfigured: hasValidEncryptionKey(env),
       providers: providerSummary(env),
     })

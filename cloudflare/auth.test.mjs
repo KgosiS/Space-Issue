@@ -66,6 +66,7 @@ async function createEnv(options = {}) {
       },
     },
     APP_BASE_URL: 'https://app.example.test',
+    AUTH_MODE: 'email-password',
     ...options,
   }
   if (options.withEmail !== false) {
@@ -376,6 +377,7 @@ test('Google SSO validates state, nonce and signed identity before creating a se
     GOOGLE_AUTH_CLIENT_ID: 'test-google-client',
     GOOGLE_AUTH_CLIENT_SECRET: 'test-google-secret',
     GOOGLE_AUTH_REDIRECT_URI: 'https://app.example.test/api/auth/google/callback',
+    BETA_EMAIL_ALLOWLIST: 'ramatlotlogalaletsang@gmail.com,sebakokgosi@gmail.com',
   })
   t.after(() => database.close())
 
@@ -399,13 +401,18 @@ test('Google SSO validates state, nonce and signed identity before creating a se
   assert.match(start.headers.get('set-cookie'), /Secure/)
 
   let fetchCount = 0
+  let activeNonce = nonce
+  let activeClaims = {}
+  let activeSigningKey = keyPair.privateKey
   const originalFetch = globalThis.fetch
   globalThis.fetch = async (input, init) => {
     fetchCount++
     const target = String(input)
     if (target === 'https://oauth2.googleapis.com/token') {
       assert.match(String(init.body), /grant_type=authorization_code/)
-      return Response.json({ id_token: await createIdToken(keyPair.privateKey, nonce) })
+      return Response.json({
+        id_token: await createIdToken(keyPair.privateKey, activeNonce, activeClaims, activeSigningKey),
+      })
     }
     if (target === 'https://www.googleapis.com/oauth2/v3/certs') {
       return Response.json({ keys: [publicJwk] })
@@ -433,14 +440,145 @@ test('Google SSO validates state, nonce and signed identity before creating a se
     const session = await worker.fetch(request('/api/auth/session', { cookie }), env)
     const body = await session.json()
     assert.equal(session.status, 200)
-    assert.equal(body.user.email, 'google@example.test')
+    assert.equal(body.user.email, 'ramatlotlogalaletsang@gmail.com')
     assert.equal('password_hash' in body.user, false)
+
+    const secondAllowedStart = await worker.fetch(request('/api/auth/google/start'), env)
+    const secondAllowedCookie = secondAllowedStart.headers.get('set-cookie').split(';', 1)[0]
+    const secondAllowedAuthorization = new URL(secondAllowedStart.headers.get('location'))
+    const secondAllowedState = secondAllowedAuthorization.searchParams.get('state')
+    activeNonce = secondAllowedAuthorization.searchParams.get('nonce')
+    activeClaims = { email: 'sebakokgosi@gmail.com', sub: 'google-subject-2' }
+    const secondAllowed = await worker.fetch(request(
+      `/api/auth/google/callback?code=valid-code&state=${encodeURIComponent(secondAllowedState)}`,
+      { cookie: secondAllowedCookie },
+    ), env)
+    assert.match(secondAllowed.headers.get('set-cookie'), /nimbus_session=/)
+    assert.equal(database.prepare('SELECT COUNT(*) AS count FROM users').get().count, 2)
+
+    const deniedStart = await worker.fetch(request('/api/auth/google/start'), env)
+    const deniedCookie = deniedStart.headers.get('set-cookie').split(';', 1)[0]
+    const deniedAuthorization = new URL(deniedStart.headers.get('location'))
+    const deniedState = deniedAuthorization.searchParams.get('state')
+    activeNonce = deniedAuthorization.searchParams.get('nonce')
+    activeClaims = { email: 'not-approved@example.test', sub: 'google-subject-denied' }
+    const denied = await worker.fetch(request(
+      `/api/auth/google/callback?code=valid-code&state=${encodeURIComponent(deniedState)}`,
+      { cookie: deniedCookie },
+    ), env)
+    assert.equal(new URL(denied.headers.get('location')).searchParams.get('auth_error'), 'beta_not_invited')
+    assert.equal(denied.headers.getSetCookie().some(value => value.startsWith('nimbus_session=')), false)
+    assert.equal(database.prepare('SELECT COUNT(*) AS count FROM users').get().count, 2)
+    assert.equal(database.prepare('SELECT COUNT(*) AS count FROM sessions').get().count, 2)
+
+    const unverifiedStart = await worker.fetch(request('/api/auth/google/start'), env)
+    const unverifiedCookie = unverifiedStart.headers.get('set-cookie').split(';', 1)[0]
+    const unverifiedAuthorization = new URL(unverifiedStart.headers.get('location'))
+    const unverifiedState = unverifiedAuthorization.searchParams.get('state')
+    activeNonce = unverifiedAuthorization.searchParams.get('nonce')
+    activeClaims = { email: 'sebakokgosi@gmail.com', email_verified: false, sub: 'google-subject-unverified' }
+    const unverified = await worker.fetch(request(
+      `/api/auth/google/callback?code=valid-code&state=${encodeURIComponent(unverifiedState)}`,
+      { cookie: unverifiedCookie },
+    ), env)
+    assert.equal(new URL(unverified.headers.get('location')).searchParams.get('auth_error'), 'google_failed')
+    assert.equal(database.prepare('SELECT COUNT(*) AS count FROM users').get().count, 2)
+    assert.equal(database.prepare('SELECT COUNT(*) AS count FROM sessions').get().count, 2)
+
+    const wrongKeyPair = await crypto.subtle.generateKey({
+      name: 'RSASSA-PKCS1-v1_5',
+      modulusLength: 2048,
+      publicExponent: new Uint8Array([1, 0, 1]),
+      hash: 'SHA-256',
+    }, true, ['sign', 'verify'])
+    const invalidIdentities = [
+      { iss: 'https://attacker.example.test' },
+      { aud: 'another-google-client' },
+      { exp: Math.floor(Date.now() / 1000) - 1 },
+      { nonce: 'wrong-nonce' },
+      { email_verified: false },
+    ]
+    for (const [index, claims] of invalidIdentities.entries()) {
+      const invalidStart = await worker.fetch(request('/api/auth/google/start'), env)
+      const invalidCookie = invalidStart.headers.get('set-cookie').split(';', 1)[0]
+      const invalidAuthorization = new URL(invalidStart.headers.get('location'))
+      const invalidState = invalidAuthorization.searchParams.get('state')
+      activeNonce = invalidAuthorization.searchParams.get('nonce')
+      activeClaims = { email: 'ramatlotlogalaletsang@gmail.com', sub: `invalid-google-sub-${index}`, ...claims }
+      activeSigningKey = keyPair.privateKey
+      const invalidIdentity = await worker.fetch(request(
+        `/api/auth/google/callback?code=valid-code&state=${encodeURIComponent(invalidState)}`,
+        { cookie: invalidCookie },
+      ), env)
+      assert.equal(new URL(invalidIdentity.headers.get('location')).searchParams.get('auth_error'), 'google_failed')
+      assert.equal(database.prepare('SELECT COUNT(*) AS count FROM users').get().count, 2)
+      assert.equal(database.prepare('SELECT COUNT(*) AS count FROM sessions').get().count, 2)
+    }
+
+    const badSignatureStart = await worker.fetch(request('/api/auth/google/start'), env)
+    const badSignatureCookie = badSignatureStart.headers.get('set-cookie').split(';', 1)[0]
+    const badSignatureAuthorization = new URL(badSignatureStart.headers.get('location'))
+    const badSignatureState = badSignatureAuthorization.searchParams.get('state')
+    activeNonce = badSignatureAuthorization.searchParams.get('nonce')
+    activeClaims = { email: 'ramatlotlogalaletsang@gmail.com', sub: 'invalid-google-signature' }
+    activeSigningKey = wrongKeyPair.privateKey
+    const badSignature = await worker.fetch(request(
+      `/api/auth/google/callback?code=valid-code&state=${encodeURIComponent(badSignatureState)}`,
+      { cookie: badSignatureCookie },
+    ), env)
+    assert.equal(new URL(badSignature.headers.get('location')).searchParams.get('auth_error'), 'google_failed')
+    assert.equal(database.prepare('SELECT COUNT(*) AS count FROM users').get().count, 2)
+    assert.equal(database.prepare('SELECT COUNT(*) AS count FROM sessions').get().count, 2)
   } finally {
     globalThis.fetch = originalFetch
   }
 })
 
-async function createIdToken(privateKey, nonce) {
+test('Google beta sign-in fails closed when the exact allowlist or callback origin is invalid', async t => {
+  const { env, database } = await createEnv({
+    AUTH_MODE: 'google-only-beta',
+    GOOGLE_AUTH_CLIENT_ID: 'test-google-client',
+    GOOGLE_AUTH_CLIENT_SECRET: 'test-google-secret',
+    GOOGLE_AUTH_REDIRECT_URI: 'https://app.example.test/api/auth/google/callback',
+    BETA_EMAIL_ALLOWLIST: 'ramatlotlogalaletsang@gmail.com,other@example.test',
+  })
+  t.after(() => database.close())
+
+  const wrongAllowlist = await worker.fetch(request('/api/auth/google/start'), env)
+  assert.equal(wrongAllowlist.status, 503)
+  assert.equal(database.prepare('SELECT COUNT(*) AS count FROM google_auth_states').get().count, 0)
+
+  env.BETA_EMAIL_ALLOWLIST = 'ramatlotlogalaletsang@gmail.com,sebakokgosi@gmail.com'
+  env.GOOGLE_AUTH_REDIRECT_URI = 'https://other.example.test/api/auth/google/callback'
+  const wrongCallback = await worker.fetch(request('/api/auth/google/start'), env)
+  assert.equal(wrongCallback.status, 503)
+  assert.equal(database.prepare('SELECT COUNT(*) AS count FROM google_auth_states').get().count, 0)
+})
+
+test('password-based endpoints are disabled by default without executing password operations', async t => {
+  const { env, database } = await createEnv()
+  t.after(() => database.close())
+  delete env.AUTH_MODE
+
+  for (const pathname of [
+    '/api/auth/register',
+    '/api/auth/verify-email',
+    '/api/auth/login',
+    '/api/auth/password/forgot',
+    '/api/auth/password/reset',
+    '/api/auth/password/recover',
+    '/api/auth/recovery-codes',
+  ]) {
+    const response = await worker.fetch(request(pathname, { method: 'POST' }), env)
+    assert.equal(response.status, 403, pathname)
+    assert.match((await response.json()).error, /disabled during the invite-only Google beta/i)
+  }
+
+  assert.equal(database.prepare('SELECT COUNT(*) AS count FROM users').get().count, 0)
+  assert.equal(database.prepare('SELECT COUNT(*) AS count FROM auth_rate_limits').get().count, 0)
+})
+
+async function createIdToken(privateKey, nonce, overrides = {}, signingKey = privateKey) {
   const header = encodeBase64Url(new TextEncoder().encode(JSON.stringify({ alg: 'RS256', kid: 'test-key' })))
   const payload = encodeBase64Url(new TextEncoder().encode(JSON.stringify({
     aud: 'test-google-client',
@@ -449,14 +587,15 @@ async function createIdToken(privateKey, nonce) {
     iss: 'https://accounts.google.com',
     nonce,
     sub: 'google-subject-1',
-    email: 'google@example.test',
+    email: 'ramatlotlogalaletsang@gmail.com',
     email_verified: true,
     name: 'Google User',
+    ...overrides,
   })))
   const signingInput = `${header}.${payload}`
   const signature = await crypto.subtle.sign(
     'RSASSA-PKCS1-v1_5',
-    privateKey,
+    signingKey,
     new TextEncoder().encode(signingInput),
   )
   return `${signingInput}.${encodeBase64Url(new Uint8Array(signature))}`

@@ -4,6 +4,12 @@
   "main": "cloudflare/worker.js",
   "compatibility_date": "2026-12-13",
   "workers_dev": true,
+  "vars": {
+    "AUTH_MODE": "google-only-beta",
+    "APP_BASE_URL": "https://tlotlang-private-cloud-pages.pages.dev",
+    "GOOGLE_AUTH_REDIRECT_URI": "https://tlotlang-private-cloud-pages.pages.dev/api/auth/google/callback",
+    "GOOGLE_REDIRECT_URI": "https://tlotlang-private-cloud-pages.pages.dev/api/oauth/google/callback"
+  },
   "d1_databases": [
     {
       "binding": "DB",

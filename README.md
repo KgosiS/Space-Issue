@@ -1,6 +1,6 @@
 # Nimbus Private Photo Cloud
 
-Nimbus is a multi-user photo and video library. Each account has its own verified email/password or Google sign-in, sessions, storage connections, uploads, media index, and live updates. The web client uses a same-origin API, SQLite, encrypted provider tokens, OAuth, and provider-confirmed uploads. It contains no sample media or hard-coded account statistics.
+Nimbus is a multi-user photo and video library. The Cloudflare R0 beta is invite-only and Google-sign-in-only; the existing Express development backend retains its separate email/password flow. Accounts have tenant-scoped sessions, storage connections, uploads, media metadata, and live updates. The web client uses a same-origin API, encrypted provider tokens, OAuth, and provider-confirmed uploads.
 
 ## Local setup
 
@@ -99,9 +99,9 @@ Wrangler runs in local mode and stores the ordinary development database under t
 - `functions/api/[[path]].js` is the Pages API proxy. It forwards Worker responses and returns JSON `502`/`503` errors if the service binding cannot be used.
 - The Worker health endpoint runs `SELECT 1 AS ok` through D1. It reports `database: connected` only after a successful result; missing bindings, query errors, and unexpected results return `503` without disclosing database details.
 - `migrations/0001_initial.sql` prepares the application schema; `migrations/0002_auth_rate_limits.sql` adds D1-backed rate limits; `migrations/0003_provider_preferences.sql` adds tenant-owned upload-destination preferences; `migrations/0004_direct_upload_sessions.sql` adds encrypted upload-session state to metadata-only jobs; `migrations/0005_password_recovery_codes.sql` adds one-time password recovery-code hashes.
-- Passwords created by the Worker use PBKDF2-HMAC-SHA-256; existing Scrypt hashes are verified and upgraded after a successful login. Session cookies are HTTP-only, `SameSite=Lax`, `Secure` on HTTPS, and 12-hour; D1 stores only a SHA-256 session-token hash. Protected reads scope by the authenticated user ID.
+- The R0 beta defaults to `AUTH_MODE=google-only-beta`; password registration, email verification, password login/reset/recovery, and recovery-code endpoints are blocked before password hashing or verification runs. The existing PBKDF2 and legacy Scrypt implementations and work factors are unchanged. Session cookies are HTTP-only, `SameSite=Lax`, `Secure` on HTTPS, and 12-hour; D1 stores only a SHA-256 session-token hash. Protected reads scope by the authenticated user ID.
 - Sensitive authenticated operations use a shared D1 counter keyed by the route and session-token hash; unauthenticated attempts are keyed by client IP. Daily scheduled cleanup removes stale counters and expired authentication/OAuth state. This is a baseline abuse control, not a substitute for a broader abuse-monitoring system.
-- When email delivery is unavailable, existing Google SSO can provide email-free sign-in. Signed-in customers can generate ten one-time recovery codes; only code hashes are stored, codes expire after 90 days, and using one changes the password and revokes sessions. Generating new codes invalidates all previously issued codes. Save the codes outside this application; there is no email-based recovery path without a tested email service.
+- The R0 beta permits only the two exact approved, verified Google email identities in the server-side `BETA_EMAIL_ALLOWLIST`. The allowlist is never returned by health or bootstrap responses. Password recovery and recovery codes are disabled in this mode.
 - The Account & data page streams a tenant-scoped NDJSON export of profile, provider-account, media, batch, and upload metadata. It excludes password hashes, sessions, provider tokens, and temporary upload-session URLs; actual media files are not included. Deletion requires a session created within the prior ten minutes, CSRF validation, and exact email confirmation. It deletes Tlotlang rows through D1 cascades but never deletes files in connected provider accounts; retained backups are not immediately rewritten.
 - The daily Worker cron clears expired provider upload-session capabilities and marks unfinished jobs failed, while retaining provider files and account credentials. Users can reselect the original file to retry; expiry cleanup does not silently choose another provider.
 - `public/_headers` applies the static Pages CSP, HSTS, frame, MIME, and referrer policies. The API Worker and Pages Function attach restrictive API response headers. This policy allows the origins used by the direct-upload client but does not establish that the providers' CORS policies work in real browsers.
@@ -114,7 +114,10 @@ Configure Worker authentication using Cloudflare environment settings (not `.env
 | Purpose | Cloudflare setting |
 | --- | --- |
 | D1 binding | `DB` |
+| Beta auth mode | Variable `AUTH_MODE=google-only-beta` (password routes also default to disabled unless explicitly set to `email-password`) |
 | Google sign-in | Variable `GOOGLE_AUTH_CLIENT_ID`; secret `GOOGLE_AUTH_CLIENT_SECRET`; variable `GOOGLE_AUTH_REDIRECT_URI` |
+| Google Drive storage | Variable `GOOGLE_CLIENT_ID`; secret `GOOGLE_CLIENT_SECRET`; variable `GOOGLE_REDIRECT_URI` |
+| Invite allowlist | Secret `BETA_EMAIL_ALLOWLIST`; must contain exactly the two approved emails, comma-separated |
 | App URL | Variable `APP_BASE_URL` |
 | Optional email delivery | Service Binding `EMAIL_DELIVERY` |
 | Provider-token encryption/decryption | Secret `TOKEN_ENCRYPTION_KEY` |
@@ -122,7 +125,38 @@ Configure Worker authentication using Cloudflare environment settings (not `.env
 | Microsoft OneDrive | Variable `MICROSOFT_CLIENT_ID`; secret `MICROSOFT_CLIENT_SECRET`; variable `MICROSOFT_REDIRECT_URI` |
 | Dropbox | Variable `DROPBOX_CLIENT_ID`; secret `DROPBOX_CLIENT_SECRET`; variable `DROPBOX_REDIRECT_URI` |
 
-Google SSO uses a one-time state and nonce, a callback-scoped HTTP-only cookie, and Google signature/claim validation. Existing password accounts are not automatically linked to Google by matching email.
+Google SSO uses a one-time state and nonce, a callback-scoped HTTP-only cookie, and Google signature/claim validation for issuer, audience, expiry, nonce, and verified email. Beta access is rejected unless the verified email exactly matches the configured allowlist. Existing password accounts are not automatically linked to Google by matching email.
+
+#### R0 invite-only Google beta OAuth setup
+
+The Pages project in `wrangler.jsonc` is named `tlotlang-private-cloud-pages`; its expected Pages origin is `https://tlotlang-private-cloud-pages.pages.dev`. The Worker config uses that origin for post-login redirects and both Google callbacks. Confirm the Pages project receives this exact address before registering callbacks; if Cloudflare assigns a different address, update the Worker variables and Google Console entries together before deployment.
+
+In Google Cloud Console:
+
+1. Select the intended Google Cloud project and enable **Google Drive API**. Do not enable billing if Google prompts for it; stop instead.
+2. Open **Google Auth Platform → Branding** and set the application name, support email, and developer contact email.
+3. Under **Audience**, choose **External** and keep the publishing status **Testing**. Add only the two approved Gmail addresses as test users:
+   - `ramatlotlogalaletsang@gmail.com`
+   - `sebakokgosi@gmail.com`
+4. Under **Data Access**, add the scopes used by the implementation:
+   - Sign-in: `openid`, `email`, `profile`
+   - Google Drive connection: `https://www.googleapis.com/auth/drive.file`, `https://www.googleapis.com/auth/drive.about.readonly`, `https://www.googleapis.com/auth/userinfo.email`
+5. Under **Clients**, create a **Web application** OAuth client and add these exact **Authorized redirect URIs** (no wildcards or trailing slash):
+   - Google sign-in: `https://tlotlang-private-cloud-pages.pages.dev/api/auth/google/callback`
+   - Google Drive storage connection: `https://tlotlang-private-cloud-pages.pages.dev/api/oauth/google/callback`
+   The implementation uses server-side redirects; no JavaScript origin is required for these flows.
+
+The same Web application client ID/secret can be assigned to both sign-in and Drive settings; the implementation requests their scopes in separate flows. Set client IDs as Worker variables and client secrets as Worker secrets. With an External app in Testing, [Google documents that refresh tokens for the Drive scopes expire after seven days](https://developers.google.com/identity/protocols/oauth2#expiration); beta users may need to reconnect Drive weekly. Google may also display its unverified-app warning until the OAuth app completes applicable verification. Do not claim sign-in or Drive uploads work until a real login and browser upload are tested.
+
+Required Worker secrets for the beta are `GOOGLE_AUTH_CLIENT_SECRET`, `BETA_EMAIL_ALLOWLIST`, and `TOKEN_ENCRYPTION_KEY`; Google Drive storage additionally requires `GOOGLE_CLIENT_SECRET`. Set the allowlist secret to exactly `ramatlotlogalaletsang@gmail.com,sebakokgosi@gmail.com`. The allowlist and all client secrets stay server-side; never add them to Vite variables, frontend code, or `.env.example`.
+
+The encryption key for `TOKEN_ENCRYPTION_KEY` must be a base64 encoding of 32 random bytes. Generate it locally and add it only after the API Worker exists:
+
+```sh
+./node_modules/.bin/wrangler secret put TOKEN_ENCRYPTION_KEY --config wrangler.worker.jsonc < /path/to/private-key-file
+```
+
+Use the same secure stdin pattern for the other Worker secrets. Do not paste secret values into chat or command arguments. OneDrive and Dropbox remain unavailable until their own credentials and callbacks are configured; their provider summaries remain `configured: false` in the meantime.
 
 ### Cloud storage connections (Stage 4)
 
@@ -136,9 +170,8 @@ Upload progress reflects browser byte transfer while a chunk is in flight and is
 
 Media removal distinguishes removing only Nimbus/Tlotlang metadata (provider file remains untouched) from provider deletion plus metadata removal. Provider deletion is destructive and requires a separate confirmation. Worker `/api/media/:id/content` and `/download` never proxy content; they return `410` and clients use provider-issued links instead.
 
-All OAuth callback URIs must be registered exactly with their providers and use the same Pages application origin:
+OneDrive and Dropbox callback URIs, when configured later, must use the same Pages application origin:
 
-- `https://<your-pages-host>/api/oauth/google/callback`
 - `https://<your-pages-host>/api/oauth/onedrive/callback`
 - `https://<your-pages-host>/api/oauth/dropbox/callback`
 
@@ -146,9 +179,9 @@ Set the corresponding `*_CLIENT_ID`, `*_CLIENT_SECRET`, and `*_REDIRECT_URI` Wor
 
 The Worker stores account, upload-job, session-capability, and media metadata only. It never accepts or forwards media bytes and does not use D1, Worker memory, Pages, or R2 for customer media. The Express provider and upload implementation remains intact as a fallback; its existing upload route still proxies file data and should not be used where browser-to-provider direct transfer is required.
 
-Cloudflare documents a [10 ms CPU limit per request on the Workers Free plan](https://developers.cloudflare.com/workers/platform/limits/). The Stage 3 authentication code uses PBKDF2-SHA-256 with 600,000 iterations for new password hashes and verifies legacy Scrypt hashes (N=16,384, r=8, p=1, 64-byte output, 32 MiB max memory). A local Node benchmark measured 509–609 ms PBKDF2 wall time and about 605 ms for legacy Scrypt verification; those figures are not Cloudflare CPU or memory measurements and do not establish compatibility. A remote Worker measurement could not be run because this environment has no Cloudflare credentials. Do not reduce the work factor based on local timings; actual Free Worker CPU/memory profiling is a production blocker.
+Cloudflare documents a [10 ms CPU limit per request on the Workers Free plan](https://developers.cloudflare.com/workers/platform/limits/). Stage 6.8.2 measured 100,000-iteration PBKDF2-HMAC-SHA-256 at 15–19 ms Cloudflare CPU in five live trials; all returned successfully, but every run exceeded the published limit. Stage 6.8.1 found that the current Workers Web Crypto runtime rejects the unchanged 600,000-iteration PBKDF2 setting. Do not reduce password-hashing work factors; password auth stays disabled in the R0 beta.
 
-The Worker does not require Resend or another paid provider. Without an `EMAIL_DELIVERY` Service Binding, health reports email as unavailable; email/password registration and email-link recovery return an explicit `503` and create no account/recovery token. Recovery codes do not depend on email, but must be generated and saved before account access is lost. If email delivery is configured, the binding must accept `POST https://email-delivery/send` with JSON fields `to`, `subject`, and `html`, and return a successful HTTP status. No email sender is included or claimed to work by default.
+The R0 Google-only beta does not require email delivery: password registration, email verification, password login/reset/recovery, and recovery-code endpoints are blocked, regardless of whether an email binding exists. The Worker does not require Resend or another paid provider, and no email sender is included or claimed to work by default.
 
 ### Local backup and restore rehearsal
 

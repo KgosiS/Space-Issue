@@ -240,3 +240,42 @@ In the Cloudflare Worker auth flow, `POST /api/auth/register` calls `hashPasswor
 **Free-plan reliability finding:** New-password registration and PBKDF2 login cannot complete under the current Worker Web Crypto limit. Legacy Scrypt verification succeeded in these tests but exceeded the CPU limit on every run; moreover, the subsequent PBKDF2 upgrade fails. Therefore neither new-password registration nor legacy-password login is reliable on the current Free configuration. No work factor, algorithm, production credential, or production resource was changed. An approved security-preserving design/runtime decision is still required before authentication can be considered compatible.
 
 The profile Worker was restored to the original harness (active version `b08df267-bbe8-4e72-9b0b-aec4dcb6c330`). No additional Cloudflare resources, paid services, application deployments, Pages projects, OAuth applications, or production-data imports were created.
+
+## Stage 6.8.2 — PBKDF2 100,000-iteration compatibility
+
+On 2026-12-14, the existing disposable profiling Worker was temporarily given a synthetic PBKDF2-HMAC-SHA-256 100,000-iteration operation. Each invocation generated a fresh 32-byte random password input and 16-byte salt. Only the operation name, trial number, and success marker were logged to correlate Cloudflare live-tail records; no password input, salt, derived value, bearer token, or secret was logged. The temporary route, log statement, and secret were removed after the trials. The Worker was restored to the original harness at version `35c60f72-fa08-42b2-8428-6c67569ea56f`; its secret list is empty and the removed route returns 404.
+
+Five independent trials with complete live-tail records:
+
+| Trial label | HTTP | Cloudflare CPU | Cloudflare wall | Client wall | Invocation outcome |
+|---:|---:|---:|---:|---:|---|
+| 60 | 200 | 18 ms | 18 ms | 132.716 ms | `ok` |
+| 61 | 200 | 15 ms | 15 ms | 32.028 ms | `ok` |
+| 62 | 200 | 19 ms | 19 ms | 50.620 ms | `ok` |
+| 63 | 200 | 17 ms | 17 ms | 41.433 ms | `ok` |
+| 64 | 200 | 17 ms | 17 ms | 35.885 ms | `ok` |
+
+Cloudflare reports 10 ms CPU per HTTP request on Workers Free. All five invocations returned successfully, but every measured CPU value exceeded that limit. The successful `ok` outcome reflects Cloudflare's documented occasional isolate flexibility; it does not make this workload reliably compatible. The client wall values include network time. The harness's `performance.now()` response field rounded to 0 ms on these invocations, so it was not treated as either CPU or Worker wall time; the figures above are the top-level Cloudflare trace measurements.
+
+### Password-storage guidance and available runtimes
+
+The current [OWASP Password Storage Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html) recommends Argon2id with at least 19 MiB, two iterations, and parallelism 1. Its PBKDF2-HMAC-SHA-256 recommendation is 600,000 iterations (noting PBKDF2 especially when FIPS-140 compliance is required). Therefore, 100,000 iterations is below OWASP's stated PBKDF2 recommendation and must not be presented as an OWASP-aligned password-storage setting.
+
+Cloudflare's [Workers Web Crypto algorithm table](https://developers.cloudflare.com/workers/runtime-apis/web-crypto/) includes PBKDF2 and HKDF as derivation algorithms, but does not include Argon2id or Scrypt. HKDF and fast digest/HMAC operations are not password-hashing substitutes. Stage 6.8.1 established that this runtime rejects PBKDF2 iteration counts above 100,000. The separate legacy Scrypt implementation measured 91–134 ms CPU in its repeated trials, far above Free's 10 ms limit. Argon2id implemented with a third-party/WASM library would not be a native Web Crypto option; its memory and CPU behavior has not been measured here and must not be assumed to fit Free.
+
+| Option | Security/runtime assessment |
+|---|---|
+| PBKDF2-HMAC-SHA-256 at 100,000 in this Worker | Supported by Web Crypto, but below OWASP's 600,000 recommendation and exceeded 10 ms CPU in all five trials. Reject as the production setting. |
+| Existing Worker Scrypt | Repeated measurements exceed the Free CPU limit; success in some invocations is not a compatibility guarantee. Reject for password login on this Worker. |
+| Argon2id in Worker via WASM/library | Could provide OWASP's preferred KDF, but is not native Web Crypto and has not been tested against Free CPU/memory constraints. Not a proven Free-plan solution. |
+| Dedicated authentication authority or managed identity service | Viable architecture if it runs on a runtime/provider whose cost, data handling, availability, and KDF support are approved. Use Argon2id with OWASP parameters, or PBKDF2-HMAC-SHA-256 at 600,000 where appropriate. Cloudflare can remain the application/API edge and validate the authority's session/token. No provider or host is selected or activated by this investigation. |
+
+### Legacy accounts and R0 recommendation
+
+Do not lower the Scrypt work factor or replace existing hashes without authenticating the account holder. A dedicated Node authentication service can verify an existing Scrypt hash with its exact legacy parameters and, only after successful login, conditionally replace it with a newly salted, approved KDF hash using the submitted password. Keep the legacy verifier isolated to the transition period; require password reset for accounts that cannot be migrated safely or remain inactive past an approved cutoff. If using a managed identity service, first verify its secure hash-import/legacy-verification support; otherwise plan a password reset rather than exporting or weakening hashes. The current Express fallback has email/password and Google routes, but its `scryptSync` calls omit explicit cost options, so it is only a starting point and is not certified by these tests as meeting current OWASP guidance.
+
+**Recommendation:** Do not implement email/password hashing or verification in the Workers Free request path. For R0, select a dedicated authentication authority (a reviewed managed identity service or a separately hosted Node service with explicit, OWASP-aligned Argon2id settings). Let that authority own registration, email verification, password reset/recovery, legacy Scrypt verification and gradual rehash, Google OIDC, account linking, and secure session issuance. Keep the Worker on application/API duties, validating the resulting session or token and preserving tenant authorization. Use Google OIDC as a separate sign-in method; it does not require password KDF work. Before implementation, approve the identity provider/hosting cost and data-handling model, account/session migration approach, and treatment of accounts whose legacy hashes cannot be verified or imported.
+
+No production configuration, password algorithm, iteration count, credential, or resource was changed. The test D1 was not used or modified. No additional Cloudflare resources, paid services, Pages projects, OAuth applications, application deployments, or production-data imports were created or performed.
+
+After profiling, read-only D1 checks reconfirmed the disposable database has 15 tables; `wrangler d1 info` and `sqlite_master` agreed. The broader `wrangler d1 list` response showed a stale `num_tables=0` summary for that database. The schema query reported `changed_db=false` and zero rows written. No command in this stage targeted `pipwise`.

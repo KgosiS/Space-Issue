@@ -47,6 +47,30 @@ test('health executes a D1 query before reporting readiness', async () => {
   assert.match(response.headers.get('content-security-policy'), /default-src 'none'/)
 })
 
+test('health reports Google readiness without exposing allowlist or OAuth values', async () => {
+  const credentials = {
+    GOOGLE_AUTH_CLIENT_ID: 'test-client-id',
+    GOOGLE_AUTH_CLIENT_SECRET: 'test-client-secret',
+    GOOGLE_AUTH_REDIRECT_URI: 'https://api.example.test/api/auth/google/callback',
+    BETA_EMAIL_ALLOWLIST: 'ramatlotlogalaletsang@gmail.com,sebakokgosi@gmail.com',
+  }
+  const response = await worker.fetch(
+    new Request('https://api.example.test/api/health'),
+    {
+      ...credentials,
+      DB: { prepare() { return { async first() { return { ok: 1 } } } } },
+    },
+  )
+
+  assert.equal(response.status, 200)
+  const body = await response.json()
+  assert.equal(body.googleAuthConfigured, true)
+  const serialized = JSON.stringify(body)
+  for (const value of Object.values(credentials)) {
+    assert.equal(serialized.includes(value), false)
+  }
+})
+
 test('health fails closed when D1 is missing, malformed, or unavailable', async () => {
   const unavailable = {
     prepare() {
@@ -172,7 +196,7 @@ test('Pages API function returns JSON errors if the Service Binding is unavailab
   }
 })
 
-test('Worker and Pages Wrangler configs bind the API Worker and D1 without secrets', async () => {
+test('Worker and Pages Wrangler configs bind the API and keep beta URLs non-secret', async () => {
   const config = JSON.parse(await readFile(new URL('../wrangler.worker.jsonc', import.meta.url), 'utf8'))
   const [database] = config.d1_databases ?? []
   const pages = JSON.parse(await readFile(new URL('../wrangler.jsonc', import.meta.url), 'utf8'))
@@ -183,7 +207,20 @@ test('Worker and Pages Wrangler configs bind the API Worker and D1 without secre
   assert.match(database?.database_id ?? '', /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i)
   assert.equal(database?.migrations_dir, 'migrations')
   assert.deepEqual(config.triggers?.crons, ['37 3 * * *'])
-  assert.equal('vars' in config, false)
+  assert.deepEqual(config.vars, {
+    AUTH_MODE: 'google-only-beta',
+    APP_BASE_URL: 'https://tlotlang-private-cloud-pages.pages.dev',
+    GOOGLE_AUTH_REDIRECT_URI: 'https://tlotlang-private-cloud-pages.pages.dev/api/auth/google/callback',
+    GOOGLE_REDIRECT_URI: 'https://tlotlang-private-cloud-pages.pages.dev/api/oauth/google/callback',
+  })
+  for (const secretName of [
+    'GOOGLE_AUTH_CLIENT_SECRET',
+    'GOOGLE_CLIENT_SECRET',
+    'BETA_EMAIL_ALLOWLIST',
+    'TOKEN_ENCRYPTION_KEY',
+  ]) {
+    assert.equal(secretName in config.vars, false)
+  }
   assert.equal(pages.pages_build_output_dir, './dist')
   assert.equal(service?.binding, 'API')
   assert.equal(service?.service, config.name)
