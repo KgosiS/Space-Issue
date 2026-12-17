@@ -11,6 +11,7 @@ import {
 
 const fragmentSize = 10 * 1024 * 1024
 const dropboxChunkSize = 8 * 1024 * 1024
+const dropboxChunkTimeoutMs = 60_000
 const checksumQueryChunkSize = 48
 const accountQueryChunkSize = 90
 const allowedExtensions = new Set(['heic', 'heif', 'jpg', 'jpeg', 'png', 'mov', 'mp4'])
@@ -397,6 +398,27 @@ async function createOneDriveSession(job, token) {
   }
 }
 
+async function createDropboxSession(token) {
+  const { body } = await providerJson(dropboxSessionUrls.start, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${token.access_token}`,
+      'content-type': 'application/octet-stream',
+      'dropbox-api-arg': JSON.stringify({ close: false }),
+    },
+    body: new Uint8Array(),
+  }, dropboxChunkTimeoutMs)
+  if (typeof body.session_id !== 'string' || !body.session_id ||
+    body.session_id.length > 1024 || hasControlCharacters(body.session_id)) {
+    throw new ProviderError(502)
+  }
+  return {
+    provider: 'dropbox',
+    sessionId: body.session_id,
+    expiresAt: Date.now() + 7 * 24 * 60 * 60 * 1000,
+  }
+}
+
 async function getUploadSession(request, env, jobId) {
   const auth = await authenticateWrite(request, env)
   if (auth.response) return auth.response
@@ -454,18 +476,32 @@ async function getUploadSession(request, env, jobId) {
 
     if (job.provider === 'dropbox') {
       if (session && session.provider !== 'dropbox') throw new ProviderError(500)
-      await env.DB.prepare(`
-        UPDATE upload_jobs SET status='Uploading', error=NULL WHERE user_id=? AND id=?
-      `).bind(auth.user.id, job.id).run()
+      if (job.provider_file_id) {
+        return jsonResponse(200, {
+          provider: 'dropbox',
+          providerFileId: job.provider_file_id,
+          chunkSize: dropboxChunkSize,
+          bytesTransferred: job.bytes_transferred,
+        })
+      }
+      if (!session) {
+        session = await createDropboxSession(token)
+        const ciphertext = await encryptSession(session, env)
+        await env.DB.prepare(`
+          UPDATE upload_jobs SET session_data=?, session_expires_at=?, status='Uploading',
+            bytes_transferred=0, error=NULL WHERE user_id=? AND id=?
+        `).bind(ciphertext, session.expiresAt, auth.user.id, job.id).run()
+        job.bytes_transferred = 0
+      } else {
+        await env.DB.prepare(`
+          UPDATE upload_jobs SET status='Uploading', error=NULL WHERE user_id=? AND id=?
+        `).bind(auth.user.id, job.id).run()
+      }
       return jsonResponse(200, {
         provider: 'dropbox',
-        accessToken: token.access_token,
-        expiresAt: token.expires_at,
-        sessionId: session?.sessionId ?? null,
-        sessionUrls: dropboxSessionUrls,
+        expiresAt: session.expiresAt,
         chunkSize: dropboxChunkSize,
         bytesTransferred: job.bytes_transferred,
-        tokenStorage: 'memory-only',
       })
     }
     return jsonResponse(409, { error: 'Unsupported storage provider for direct upload' })
@@ -480,6 +516,200 @@ async function getUploadSession(request, env, jobId) {
   }
 }
 
+function parseDropboxRange(value, fileSize) {
+  const finalize = value?.match(/^bytes \*\/(\d+)$/)
+  if (finalize) {
+    const total = Number(finalize[1])
+    return Number.isSafeInteger(total) && total === fileSize
+      ? { start: total, end: total - 1, total, finalize: true }
+      : null
+  }
+  const range = value?.match(/^bytes (\d+)-(\d+)\/(\d+)$/)
+  if (!range) return null
+  const start = Number(range[1])
+  const end = Number(range[2])
+  const total = Number(range[3])
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) ||
+    !Number.isSafeInteger(total) || total !== fileSize || start < 0 ||
+    end < start || end >= total || end - start + 1 > dropboxChunkSize) return null
+  return { start, end, total, finalize: false }
+}
+
+async function readDropboxChunk(request) {
+  const reader = request.body?.getReader()
+  if (!reader) return new Uint8Array()
+  const chunks = []
+  let total = 0
+  while (true) {
+    const { done, value } = await reader.read()
+    if (done) break
+    total += value.byteLength
+    if (total > dropboxChunkSize) {
+      await reader.cancel()
+      return null
+    }
+    chunks.push(value)
+  }
+  const body = new Uint8Array(total)
+  let offset = 0
+  for (const chunk of chunks) {
+    body.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  return body
+}
+
+async function saveDropboxUploadState(job, env, { bytesTransferred, providerFileId = null }) {
+  await env.DB.prepare(`
+    UPDATE upload_jobs SET
+      bytes_transferred=MAX(bytes_transferred, ?),
+      provider_file_id=COALESCE(?, provider_file_id),
+      status='Uploading', error=NULL
+    WHERE user_id=? AND id=? AND status IN ('Preparing', 'Uploading', 'Verifying')
+  `).bind(bytesTransferred, providerFileId, job.user_id, job.id).run()
+}
+
+async function saveDropboxUploadOffset(job, env, bytesTransferred) {
+  await env.DB.prepare(`
+    UPDATE upload_jobs SET bytes_transferred=?
+    WHERE user_id=? AND id=? AND bytes_transferred=?
+      AND status IN ('Preparing', 'Uploading', 'Verifying')
+  `).bind(bytesTransferred, job.user_id, job.id, job.bytes_transferred).run()
+}
+
+async function uploadDropboxChunk(request, env, jobId) {
+  const auth = await authenticateWrite(request, env)
+  if (auth.response) return auth.response
+  const job = await loadOwnedJob(auth.user.id, jobId, env)
+  if (!job) return jsonResponse(404, { error: 'Upload job not found' })
+  if (job.provider !== 'dropbox') return jsonResponse(409, { error: 'This upload does not use Dropbox' })
+  if (!providerEnabled(job.provider)) {
+    return jsonResponse(503, { error: `${providerName(job.provider)} uploads are temporarily disabled` })
+  }
+  if (job.status === 'Completed' || job.status === 'Cancelled') {
+    return jsonResponse(409, { error: 'This upload is no longer active' })
+  }
+  if (job.account_status !== 'connected') {
+    return jsonResponse(409, { error: 'Reconnect the selected storage account before resuming this upload' })
+  }
+  if (job.provider_file_id) {
+    return jsonResponse(200, {
+      providerFileId: job.provider_file_id,
+      bytesTransferred: job.file_size,
+    })
+  }
+
+  const range = parseDropboxRange(request.headers.get('content-range'), job.file_size)
+  if (!range) return jsonResponse(400, { error: 'Dropbox upload range is invalid' })
+  const declaredLength = Number(request.headers.get('content-length') ?? 0)
+  if (declaredLength > dropboxChunkSize) {
+    return jsonResponse(413, { error: 'Dropbox upload chunks cannot exceed 8 MiB' })
+  }
+  if (range.start !== job.bytes_transferred) {
+    return jsonResponse(409, {
+      error: 'Dropbox upload offset changed. Resume from the confirmed position.',
+      correctOffset: job.bytes_transferred,
+    })
+  }
+
+  let chunk
+  try {
+    chunk = await readDropboxChunk(request)
+  } catch {
+    return jsonResponse(400, { error: 'Dropbox upload chunk could not be read' })
+  }
+  if (!chunk) return jsonResponse(413, { error: 'Dropbox upload chunks cannot exceed 8 MiB' })
+  const expectedLength = range.finalize ? 0 : range.end - range.start + 1
+  if (chunk.byteLength !== expectedLength || chunk.byteLength > dropboxChunkSize) {
+    return jsonResponse(400, { error: 'Dropbox upload chunk size does not match its range' })
+  }
+  if (range.finalize && job.bytes_transferred !== job.file_size) {
+    return jsonResponse(409, {
+      error: 'Dropbox upload is not ready to finalize.',
+      correctOffset: job.bytes_transferred,
+    })
+  }
+
+  const account = providerAccountForJob(job)
+  try {
+    const token = await refreshAccessToken(account, env)
+    const session = await decryptSession(job, env)
+    if (session?.provider !== 'dropbox' || !session.sessionId) {
+      return jsonResponse(409, { error: 'Dropbox upload session expired. Request a new session and resume.' })
+    }
+
+    const isFinal = range.finalize || range.end + 1 === range.total
+    const endpoint = isFinal ? dropboxSessionUrls.finish : dropboxSessionUrls.append
+    const argument = isFinal
+      ? {
+        cursor: { session_id: session.sessionId, offset: range.start },
+        commit: {
+          path: `/${job.filename}`,
+          mode: 'add',
+          autorename: false,
+          mute: true,
+          strict_conflict: false,
+        },
+      }
+      : {
+        cursor: { session_id: session.sessionId, offset: range.start },
+        close: false,
+      }
+    const { body } = await providerJson(endpoint, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${token.access_token}`,
+        'content-type': 'application/octet-stream',
+        'dropbox-api-arg': JSON.stringify(argument),
+      },
+      body: chunk,
+    }, dropboxChunkTimeoutMs)
+
+    if (isFinal) {
+      if (typeof body.id !== 'string' || !body.id || body.id.length > 2048 ||
+        hasControlCharacters(body.id) || body.name !== job.filename ||
+        Number(body.size) !== job.file_size) {
+        throw new ProviderError(502)
+      }
+      await saveDropboxUploadState(job, env, {
+        bytesTransferred: job.file_size,
+        providerFileId: body.id,
+      })
+      return jsonResponse(200, {
+        providerFileId: body.id,
+        bytesTransferred: job.file_size,
+      })
+    }
+
+    const bytesTransferred = range.end + 1
+    await saveDropboxUploadState(job, env, { bytesTransferred })
+    return jsonResponse(200, { bytesTransferred })
+  } catch (error) {
+    if (error instanceof ProviderError && error.status === 409) {
+      const correctOffset = Number(error.details?.error?.incorrect_offset?.correct_offset)
+      if (Number.isSafeInteger(correctOffset) && correctOffset >= 0 && correctOffset <= job.file_size) {
+        try {
+          await saveDropboxUploadOffset(job, env, correctOffset)
+        } catch {
+          return jsonResponse(503, { error: 'Dropbox upload position could not be saved. Retry the upload.' })
+        }
+        return jsonResponse(409, {
+          error: 'Dropbox upload offset changed. Resume from the confirmed position.',
+          correctOffset,
+        })
+      }
+      return jsonResponse(409, { error: 'Dropbox rejected this upload chunk.' })
+    }
+    if (error instanceof ProviderError &&
+      (error.status === 401 || error.status === 403 || error.code === 'invalid_grant')) {
+      await markAccountStatus(account, env, 'reconnect_required')
+      return jsonResponse(401, { error: 'Storage authorization expired. Reconnect this account.' })
+    }
+    console.error('Dropbox upload chunk could not be transferred')
+    return jsonResponse(502, { error: 'Dropbox could not accept this upload chunk' })
+  }
+}
+
 async function saveUploadProgress(request, env, jobId) {
   const auth = await authenticateWrite(request, env)
   if (auth.response) return auth.response
@@ -489,38 +719,21 @@ async function saveUploadProgress(request, env, jobId) {
   }
   const job = await loadOwnedJob(auth.user.id, jobId, env)
   if (!job) return jsonResponse(404, { error: 'Upload job not found' })
+  if (job.provider === 'dropbox') {
+    return jsonResponse(409, { error: 'Dropbox upload progress is recorded by the API' })
+  }
   if (!['Preparing', 'Uploading', 'Verifying'].includes(job.status) ||
     body.bytesTransferred > job.file_size) {
     return jsonResponse(409, { error: 'Upload is no longer active or progress exceeds the file size' })
-  }
-  let sessionCiphertext = job.session_data
-  if (body.sessionId !== undefined) {
-    if (job.provider !== 'dropbox' || typeof body.sessionId !== 'string' ||
-      body.sessionId.length < 8 || body.sessionId.length > 1024 ||
-      hasControlCharacters(body.sessionId)) {
-      return jsonResponse(400, { error: 'Provider upload session is invalid' })
-    }
-    const currentSession = await decryptSession(job, env)
-    if (currentSession?.sessionId && currentSession.sessionId !== body.sessionId) {
-      return jsonResponse(409, { error: 'A different provider upload session is already active' })
-    }
-    sessionCiphertext = await encryptSession({
-      provider: 'dropbox',
-      sessionId: body.sessionId,
-      expiresAt: Date.now() + 7 * 24 * 60 * 60 * 1000,
-    }, env)
   }
   try {
     await env.DB.prepare(`
       UPDATE upload_jobs SET status='Uploading',
         bytes_transferred=MAX(bytes_transferred, ?),
-        session_data=?, session_expires_at=COALESCE(session_expires_at, ?),
         error=NULL
       WHERE user_id=? AND id=? AND status IN ('Preparing', 'Uploading', 'Verifying')
     `).bind(
       body.bytesTransferred,
-      sessionCiphertext,
-      body.sessionId ? Date.now() + 7 * 24 * 60 * 60 * 1000 : null,
       auth.user.id,
       job.id,
     ).run()
@@ -912,7 +1125,7 @@ export async function handleUploadRequest(request, env) {
     return limited ?? createBatch(request, env)
   }
 
-  const uploadMatch = pathname.match(/^\/api\/uploads\/([^/]+)\/(session|progress|complete|cancel|failed|verify)$/)
+  const uploadMatch = pathname.match(/^\/api\/uploads\/([^/]+)\/(session|chunk|progress|complete|cancel|failed|verify)$/)
   if (uploadMatch) {
     let jobId
     try {
@@ -926,10 +1139,12 @@ export async function handleUploadRequest(request, env) {
         : action === 'complete' ? 'POST'
           : 'POST'
     if (method !== requiredMethod) return jsonResponse(405, { error: 'Method not allowed' })
-    const limit = action === 'session' ? 60 : action === 'failed' ? 20 : 120
+    const limit = action === 'session' ? 60 : action === 'failed' ? 20
+      : action === 'chunk' ? 600 : 120
     const limited = await rateLimit(request, env, limit, 15 * 60 * 1000, `uploads:${action}`)
     if (limited) return limited
     if (action === 'session') return getUploadSession(request, env, jobId)
+    if (action === 'chunk') return uploadDropboxChunk(request, env, jobId)
     if (action === 'progress') return saveUploadProgress(request, env, jobId)
     if (action === 'complete') return completeUpload(request, env, jobId)
     if (action === 'cancel') return cancelUpload(request, env, jobId)

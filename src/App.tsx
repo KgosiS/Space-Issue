@@ -47,9 +47,8 @@ type PlannedJob = { clientId: string; filename: string; size: number; checksum: 
 type AllocationGroup = { key: string; name: string; account: NonNullable<PlannedJob['account']>; files: PlannedJob[]; totalBytes: number }
 type DirectUploadSession = {
   provider: string; sessionUrl?: string; uploadUrl?: string; expiresAt?: number
-  fragmentSize?: number; chunkSize?: number; sessionId?: string | null
-  sessionUrls?: { start: string; append: string; finish: string }
-  accessToken?: string; bytesTransferred: number
+  fragmentSize?: number; chunkSize?: number
+  providerFileId?: string; bytesTransferred: number
 }
 
 function providerRequest(
@@ -81,7 +80,7 @@ function providerRequest(
     }
     xhr.onerror = () => {
       settle()
-      reject(new Error('Network or browser CORS error during direct provider upload. Re-select the original file to resume.'))
+      reject(new Error('Network or browser CORS error during upload. Re-select the original file to resume.'))
     }
     xhr.onabort = () => {
       settle()
@@ -511,15 +510,12 @@ export default function App() {
     const reportProgress = (bytes: number) => {
       setTransferring(current => ({ ...current, [job.id]: Math.min(100, Math.round(bytes / job.size * 100)) }))
     }
-    const saveProgress = (bytes: number, sessionId?: string) => request(
+    const saveProgress = (bytes: number) => request(
       `/api/uploads/${encodeURIComponent(job.id)}/progress`,
       csrfToken,
       {
         method: 'POST',
-        body: JSON.stringify({
-          bytesTransferred: bytes,
-          ...(sessionId ? { sessionId } : {}),
-        }),
+        body: JSON.stringify({ bytesTransferred: bytes }),
       },
     )
     const parseResponse = (responseText: string) => {
@@ -540,8 +536,6 @@ export default function App() {
       activeUploadXhr,
       loaded => reportProgress(baseOffset + loaded),
     )
-
-    let clearDropboxAuthorization: (() => void) | null = null
 
     try {
       const session = await request<DirectUploadSession>(
@@ -659,100 +653,80 @@ export default function App() {
           const result = parseResponse(response.responseText)
           if (typeof result.id === 'string') providerFileId = result.id
         }
-      } else if (session.provider === 'dropbox' && session.sessionUrls && session.accessToken) {
-        const authorization = { authorization: `Bearer ${session.accessToken}` }
-        session.accessToken = undefined
-        clearDropboxAuthorization = () => { authorization.authorization = '' }
-        const dropboxHeaders = (argument: Record<string, unknown>) => ({
-          ...authorization,
-          'content-type': 'application/octet-stream',
-          'dropbox-api-arg': JSON.stringify(argument),
-        })
-        const retryDropboxRequest = async (
-          url: string,
-          headers: Record<string, string>,
-          body: Blob,
-          baseOffset: number,
-        ) => {
-          for (let attempt = 0; attempt < 4; attempt++) {
-            try {
-              const response = await xhrCall(url, 'POST', headers, body, baseOffset)
-              if (response.status !== 429 && response.status < 500) return response
-              if (attempt === 3) return response
-            } catch (cause) {
-              if (cancelledUploadJobs.current.has(job.id) || attempt === 3) throw cause
-            }
-            await wait(500 * (2 ** attempt))
-          }
-          throw new Error('Dropbox upload failed after retries')
-        }
-        let sessionId = session.sessionId ?? ''
+      } else if (session.provider === 'dropbox' && session.chunkSize) {
         let offset = Math.min(file.size, session.bytesTransferred)
-        if (!sessionId) {
-          const firstEnd = Math.min(file.size, session.chunkSize ?? 8 * 1024 * 1024)
-          const response = await retryDropboxRequest(
-            session.sessionUrls.start,
-            dropboxHeaders({ close: false }),
-            file.slice(0, firstEnd),
-            0,
-          )
-          if (response.status !== 200) throw new Error(`Dropbox upload session failed (${response.status})`)
-          const result = parseResponse(response.responseText)
-          sessionId = typeof result.session_id === 'string' ? result.session_id : ''
-          if (!sessionId) throw new Error('Dropbox did not return an upload session')
-          offset = firstEnd
-          await saveProgress(offset, sessionId)
-          reportProgress(offset)
-        }
-        while (offset < file.size) {
-          const end = Math.min(offset + (session.chunkSize ?? 8 * 1024 * 1024), file.size)
-          const isLast = end === file.size
-          const endpoint = isLast ? session.sessionUrls.finish : session.sessionUrls.append
-          const argument = isLast
-            ? {
-              cursor: { session_id: sessionId, offset },
-              commit: { path: `/${job.filename}`, mode: 'add', autorename: true, mute: true, strict_conflict: false },
+        providerFileId = session.providerFileId ?? ''
+        while (!providerFileId && offset < file.size) {
+          const end = Math.min(offset + session.chunkSize, file.size)
+          let confirmed = false
+          for (let attempt = 0; attempt < 4 && !confirmed; attempt++) {
+            try {
+              const response = await xhrCall(
+                `/api/uploads/${encodeURIComponent(job.id)}/chunk`,
+                'POST',
+                {
+                  'content-type': 'application/octet-stream',
+                  'content-range': `bytes ${offset}-${end - 1}/${file.size}`,
+                  'x-csrf-token': csrfToken,
+                },
+                file.slice(offset, end),
+                offset,
+              )
+              const result = parseResponse(response.responseText)
+              if (response.status === 200) {
+                const nextOffset = Number(result.bytesTransferred ?? end)
+                if (!Number.isSafeInteger(nextOffset) || nextOffset < offset || nextOffset > file.size) {
+                  throw new Error('Dropbox returned an invalid upload position')
+                }
+                offset = nextOffset
+                providerFileId = typeof result.providerFileId === 'string' ? result.providerFileId : ''
+                reportProgress(offset)
+                confirmed = true
+              } else if (response.status === 409) {
+                const correctOffset = Number(result.correctOffset)
+                if (!Number.isSafeInteger(correctOffset) || correctOffset < 0 || correctOffset > file.size) {
+                  throw new Error(`Dropbox upload failed (${response.status}): ${String(result.error ?? 'Invalid upload offset')}`)
+                }
+                if (correctOffset === offset) {
+                  if (attempt === 3) {
+                    throw new Error(`Dropbox upload failed (${response.status}): ${String(result.error ?? 'Upload offset did not advance')}`)
+                  }
+                  await wait(500 * (2 ** attempt))
+                  continue
+                }
+                offset = correctOffset
+                reportProgress(offset)
+                confirmed = true
+              } else if (response.status === 429 || response.status >= 500) {
+                throw new Error(`Temporary Dropbox upload error (${response.status})`)
+              } else {
+                throw new Error(`Dropbox upload failed (${response.status}): ${String(result.error ?? 'Unknown error')}`)
+              }
+            } catch (cause) {
+              const retryable = cause instanceof Error && (
+                cause.message.startsWith('Temporary Dropbox upload error') ||
+                cause.message.startsWith('Network or browser CORS error')
+              )
+              if (cancelledUploadJobs.current.has(job.id) || attempt === 3 || !retryable) throw cause
+              await wait(500 * (2 ** attempt))
             }
-            : { cursor: { session_id: sessionId, offset }, close: false }
-          const response = await retryDropboxRequest(
-            endpoint,
-            dropboxHeaders(argument),
-            file.slice(offset, end),
-            offset,
-          )
-          if (response.status === 409) {
-            const result = parseResponse(response.responseText)
-            const correct = (result.error as { incorrect_offset?: { correct_offset?: number } } | undefined)
-              ?.incorrect_offset?.correct_offset
-            if (!Number.isSafeInteger(correct) || Number(correct) < 0 || Number(correct) > file.size) {
-              throw new Error('Dropbox upload offset could not be recovered. Retry this upload.')
-            }
-            offset = Number(correct)
-            continue
-          }
-          if (response.status !== 200) throw new Error(`Dropbox upload failed (${response.status})`)
-          offset = end
-          if (isLast) {
-            const result = parseResponse(response.responseText)
-            providerFileId = typeof result.id === 'string' ? result.id : ''
-            if (!providerFileId) throw new Error('Dropbox did not return a completed file ID')
-          } else {
-            await saveProgress(offset, sessionId)
           }
         }
         if (!providerFileId && offset === file.size) {
-          const response = await retryDropboxRequest(
-            session.sessionUrls.finish,
-            dropboxHeaders({
-              cursor: { session_id: sessionId, offset },
-              commit: { path: `/${job.filename}`, mode: 'add', autorename: true, mute: true, strict_conflict: false },
-            }),
+          const response = await xhrCall(
+            `/api/uploads/${encodeURIComponent(job.id)}/chunk`,
+            'POST',
+            {
+              'content-type': 'application/octet-stream',
+              'content-range': `bytes */${file.size}`,
+              'x-csrf-token': csrfToken,
+            },
             new Blob(),
             offset,
           )
           if (response.status !== 200) throw new Error(`Dropbox upload could not be finalized (${response.status})`)
           const result = parseResponse(response.responseText)
-          providerFileId = typeof result.id === 'string' ? result.id : ''
+          providerFileId = typeof result.providerFileId === 'string' ? result.providerFileId : ''
         }
       } else {
         throw new Error('The provider did not return a valid direct-upload session')
@@ -770,7 +744,6 @@ export default function App() {
       }
       throw cause
     } finally {
-      clearDropboxAuthorization?.()
       activeUploadXhr.current = null
       activeUploadJobId.current = ''
       setCanCancelDirect(false)

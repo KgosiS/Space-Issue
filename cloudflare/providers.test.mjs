@@ -185,7 +185,7 @@ test('Worker token encryption matches the existing AES-256-GCM iv.tag.ciphertext
   assert.deepEqual(await decryptProviderToken(legacy, encryptionKey), payload)
 })
 
-test('OAuth state is session-bound and permits Google and OneDrive connections', async t => {
+test('OAuth state is session-bound and permits all configured storage providers', async t => {
   const { env, database, sessions } = await createFixture()
   t.after(() => database.close())
   const originalFetch = globalThis.fetch
@@ -195,10 +195,10 @@ test('OAuth state is session-bound and permits Google and OneDrive connections',
   const health = await worker.fetch(makeRequest('/api/health'), env)
   const healthBody = await health.json()
   assert.equal(healthBody.encryptionConfigured, true)
-  assert.deepEqual(healthBody.providers.map(provider => provider.enabled), [true, true, false])
-  assert.deepEqual(healthBody.providers.map(provider => provider.configured), [true, true, false])
+  assert.deepEqual(healthBody.providers.map(provider => provider.enabled), [true, true, true])
+  assert.deepEqual(healthBody.providers.map(provider => provider.configured), [true, true, true])
 
-  for (const provider of ['google', 'onedrive']) {
+  for (const provider of ['google', 'onedrive', 'dropbox']) {
     const started = await startOAuth(env, sessions['user-a'], provider)
     assert.equal(started.response.status, 200)
     assert.match(started.response.headers.get('set-cookie'), /HttpOnly/)
@@ -212,6 +212,10 @@ test('OAuth state is session-bound and permits Google and OneDrive connections',
       assert.ok(scopes.includes('https://www.googleapis.com/auth/drive.metadata.readonly'))
       assert.ok(!scopes.includes('https://www.googleapis.com/auth/drive.about.readonly'))
     }
+    if (provider === 'dropbox') {
+      assert.equal(authorization.searchParams.get('token_access_type'), 'offline')
+      assert.ok(authorization.searchParams.get('scope').split(' ').includes('files.content.read'))
+    }
     assert.equal(
       database.prepare('SELECT provider FROM oauth_states WHERE state=?').get(await sha256Hex(state)).provider,
       provider,
@@ -223,16 +227,11 @@ test('OAuth state is session-bound and permits Google and OneDrive connections',
     assert.match(finished.headers.get('location'), new RegExp(`storage_connected=${provider}`))
   }
 
-  assert.equal(database.prepare('SELECT COUNT(*) AS count FROM accounts WHERE user_id=?').get('user-a').count, 2)
+  assert.equal(database.prepare('SELECT COUNT(*) AS count FROM accounts WHERE user_id=?').get('user-a').count, 3)
   assert.deepEqual(
     database.prepare('SELECT provider FROM accounts WHERE user_id=? ORDER BY provider').all('user-a').map(row => row.provider),
-    ['google', 'onedrive'],
+    ['dropbox', 'google', 'onedrive'],
   )
-
-  const disabledDropbox = await startOAuth(env, sessions['user-a'], 'dropbox')
-  assert.equal(disabledDropbox.response.status, 503)
-  assert.match(disabledDropbox.body.error, /temporarily disabled/)
-  assert.equal(database.prepare('SELECT COUNT(*) AS count FROM oauth_states WHERE provider=?').get('dropbox').count, 0)
 
   const reused = await startOAuth(env, sessions['user-a'], 'google')
   const reusedState = new URL(reused.body.authorizationUrl).searchParams.get('state')

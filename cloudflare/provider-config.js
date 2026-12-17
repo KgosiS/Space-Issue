@@ -32,15 +32,13 @@ const definitions = {
     redirectUriName: 'DROPBOX_REDIRECT_URI',
     authorizationUrl: 'https://www.dropbox.com/oauth2/authorize',
     tokenUrl: 'https://api.dropboxapi.com/oauth2/token',
-    scopes: ['account_info.read', 'files.content.write', 'files.metadata.read'],
+    scopes: ['account_info.read', 'files.content.read', 'files.content.write', 'files.metadata.read'],
     maxFileBytes: 350 * 1024 ** 3,
   },
 }
 
-const disabledProviders = new Set(['dropbox'])
-
 export function providerEnabled(provider) {
-  return !disabledProviders.has(provider)
+  return Object.hasOwn(definitions, provider)
 }
 
 export function getProviderConfig(provider, env) {

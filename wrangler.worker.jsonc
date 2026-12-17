@@ -10,7 +10,9 @@
     "GOOGLE_AUTH_CLIENT_ID": "251387356778-46d79vu68bai0q7pul98mqam5km9kktj.apps.googleusercontent.com",
     "GOOGLE_AUTH_REDIRECT_URI": "https://tlotlang-private-cloud-pages.pages.dev/api/auth/google/callback",
     "GOOGLE_CLIENT_ID": "251387356778-46d79vu68bai0q7pul98mqam5km9kktj.apps.googleusercontent.com",
-    "GOOGLE_REDIRECT_URI": "https://tlotlang-private-cloud-pages.pages.dev/api/oauth/google/callback"
+    "GOOGLE_REDIRECT_URI": "https://tlotlang-private-cloud-pages.pages.dev/api/oauth/google/callback",
+    "MICROSOFT_REDIRECT_URI": "https://tlotlang-private-cloud-pages.pages.dev/api/oauth/onedrive/callback",
+    "DROPBOX_REDIRECT_URI": "https://tlotlang-private-cloud-pages.pages.dev/api/oauth/dropbox/callback"
   },
   "d1_databases": [
     {

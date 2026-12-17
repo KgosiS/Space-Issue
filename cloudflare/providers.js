@@ -7,10 +7,11 @@ const oauthStateLifetimeMs = 10 * 60 * 1000
 const refreshLeewayMs = 60 * 1000
 
 export class ProviderError extends Error {
-  constructor(status, code = '') {
+  constructor(status, code = '', details = null) {
     super('Provider request failed')
     this.status = status
     this.code = code
+    this.details = details
   }
 }
 
@@ -84,10 +85,10 @@ function configIsReady(provider, env) {
     Boolean(config?.clientId && config.clientSecret && config.redirectUri && hasValidEncryptionKey(env))
 }
 
-export async function providerJson(url, init = {}) {
+export async function providerJson(url, init = {}, timeoutMs = 10_000) {
   let response
   try {
-    response = await fetch(url, { ...init, signal: AbortSignal.timeout(10_000) })
+    response = await fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) })
   } catch {
     throw new ProviderError(502)
   }
@@ -99,9 +100,13 @@ export async function providerJson(url, init = {}) {
     if (response.ok) throw new ProviderError(502)
   }
   if (!response.ok) {
+    const errorCode = typeof body?.error === 'string'
+      ? body.error
+      : typeof body?.error?.['.tag'] === 'string' ? body.error['.tag'] : ''
     throw new ProviderError(
       response.status,
-      typeof body?.error === 'string' ? body.error : '',
+      errorCode,
+      body,
     )
   }
   return { response, body }

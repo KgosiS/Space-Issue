@@ -107,6 +107,19 @@ function makeRequest(path, { method = 'GET', body, session, csrf = true } = {}) 
   })
 }
 
+function makeDropboxChunkRequest(path, { body, session, contentRange } = {}) {
+  return new Request(`https://app.example.test${path}`, {
+    method: 'POST',
+    headers: {
+      cookie: session.cookie,
+      'x-csrf-token': session.csrf,
+      'content-range': contentRange,
+      'content-type': 'application/octet-stream',
+    },
+    body,
+  })
+}
+
 async function addAccount(database, {
   id,
   userId = 'user-a',
@@ -395,67 +408,121 @@ test('Google Drive and OneDrive upload sessions are tenant-scoped and completion
   assert.equal(database.prepare('SELECT COUNT(*) AS count FROM media WHERE user_id=?').get('user-a').count, 2)
 })
 
-test('Dropbox connections and direct uploads are disabled without exposing access tokens', async t => {
+test('Dropbox uploads proxy chunks through the API and keep provider credentials server-side', async t => {
   const { env, database, sessions } = await createFixture()
   t.after(() => database.close())
   const account = await addAccount(database, { id: 'dropbox-account', provider: 'dropbox' })
-  const checksum = 'a'.repeat(64)
-  const fileInfo = file('dropbox-photo.jpg', checksum, account.id)
+  const uploadFile = { ...file('dropbox-photo.jpg', 'a'.repeat(64), account.id), size: 1024 }
+  const job = await makeUploadJob(env, sessions['user-a'], uploadFile)
+  const requestedChunks = []
+  let appendAttempts = 0
+  mockFetch(t, async (url, init) => {
+    if (url.hostname === 'content.dropboxapi.com' && url.pathname.endsWith('/upload_session/start')) {
+      assert.equal(init.headers['authorization'], 'Bearer dropbox-access')
+      return Response.json({ session_id: 'private-dropbox-session' })
+    }
+    if (url.hostname === 'content.dropboxapi.com' && url.pathname.endsWith('/upload_session/append_v2')) {
+      appendAttempts++
+      if (appendAttempts === 1) {
+        return Response.json({
+          error: { '.tag': 'incorrect_offset', incorrect_offset: { correct_offset: 256 } },
+        }, { status: 409 })
+      }
+      requestedChunks.push({ offset: JSON.parse(init.headers['dropbox-api-arg']).cursor.offset, size: init.body.byteLength })
+      return new Response(null, { status: 200 })
+    }
+    if (url.hostname === 'content.dropboxapi.com' && url.pathname.endsWith('/upload_session/finish')) {
+      const args = JSON.parse(init.headers['dropbox-api-arg'])
+      assert.equal(args.cursor.offset, 512)
+      assert.equal(args.commit.autorename, false)
+      requestedChunks.push({ offset: args.cursor.offset, size: init.body.byteLength })
+      return Response.json({ id: 'id:dropbox-file', name: uploadFile.name, size: uploadFile.size })
+    }
+    if (url.hostname === 'api.dropboxapi.com' && url.pathname.endsWith('/files/get_metadata')) {
+      return Response.json({
+        id: 'id:dropbox-file',
+        '.tag': 'file',
+        name: uploadFile.name,
+        size: uploadFile.size,
+        content_hash: 'dropbox-content-hash',
+        path_display: `/${uploadFile.name}`,
+      })
+    }
+    throw new Error(`Unexpected Dropbox request: ${url.href}`)
+  })
 
-  const plan = await worker.fetch(makeRequest('/api/uploads/plan', {
+  const session = await worker.fetch(makeRequest(`/api/uploads/${job.id}/session`, {
     method: 'POST',
     session: sessions['user-a'],
-    body: { files: [{ ...fileInfo, clientId: 'dropbox-file' }] },
   }), env)
-  assert.equal(plan.status, 200)
-  const planBody = await plan.json()
-  assert.equal(planBody.jobs[0].accepted, false)
-  assert.match(planBody.jobs[0].error, /temporarily disabled/)
+  assert.equal(session.status, 200)
+  const sessionBody = await session.json()
+  assert.equal(sessionBody.provider, 'dropbox')
+  assert.equal(sessionBody.bytesTransferred, 0)
+  assert.equal(sessionBody.accessToken, undefined)
+  assert.equal(sessionBody.sessionId, undefined)
+  assert.equal(sessionBody.sessionUrls, undefined)
+  assert.equal(JSON.stringify(sessionBody).includes('dropbox-access'), false)
+  assert.equal(JSON.stringify(sessionBody).includes('private-dropbox-session'), false)
+  const storedSession = await decryptProviderToken(
+    database.prepare('SELECT session_data FROM upload_jobs WHERE id=?').get(job.id).session_data,
+    encryptionKey,
+  )
+  assert.equal(storedSession.sessionId, 'private-dropbox-session')
 
-  const batch = await worker.fetch(makeRequest('/api/uploads/batches', {
+  const staleOffset = await worker.fetch(makeDropboxChunkRequest(`/api/uploads/${job.id}/chunk`, {
+    body: new Uint8Array(512),
+    contentRange: 'bytes 1-512/1024',
+    session: sessions['user-a'],
+  }), env)
+  assert.equal(staleOffset.status, 409)
+  assert.equal((await staleOffset.json()).correctOffset, 0)
+
+  const firstChunk = await worker.fetch(makeDropboxChunkRequest(`/api/uploads/${job.id}/chunk`, {
+    body: new Uint8Array(512),
+    contentRange: 'bytes 0-511/1024',
+    session: sessions['user-a'],
+  }), env)
+  assert.equal(firstChunk.status, 409)
+  assert.equal((await firstChunk.json()).correctOffset, 256)
+  assert.equal(database.prepare('SELECT bytes_transferred FROM upload_jobs WHERE id=?').get(job.id).bytes_transferred, 256)
+
+  const resumedChunk = await worker.fetch(makeDropboxChunkRequest(`/api/uploads/${job.id}/chunk`, {
+    body: new Uint8Array(256),
+    contentRange: 'bytes 256-511/1024',
+    session: sessions['user-a'],
+  }), env)
+  assert.equal(resumedChunk.status, 200)
+  assert.equal((await resumedChunk.json()).bytesTransferred, 512)
+
+  const spoofedProgress = await worker.fetch(makeRequest(`/api/uploads/${job.id}/progress`, {
     method: 'POST',
     session: sessions['user-a'],
-    body: { files: [{ ...fileInfo, groupName: '' }] },
+    body: { bytesTransferred: 1024 },
   }), env)
-  assert.equal(batch.status, 503)
-  assert.match(await batch.text(), /temporarily disabled/)
-  assert.equal(database.prepare('SELECT COUNT(*) AS count FROM upload_jobs').get().count, 0)
+  assert.equal(spoofedProgress.status, 409)
+  assert.equal(database.prepare('SELECT bytes_transferred FROM upload_jobs WHERE id=?').get(job.id).bytes_transferred, 512)
 
-  const defaultDestination = await worker.fetch(makeRequest('/api/preferences/upload-destination', {
-    method: 'PUT',
+  const finalChunk = await worker.fetch(makeDropboxChunkRequest(`/api/uploads/${job.id}/chunk`, {
+    body: new Uint8Array(512),
+    contentRange: 'bytes 512-1023/1024',
     session: sessions['user-a'],
-    body: { accountId: account.id },
   }), env)
-  assert.equal(defaultDestination.status, 409)
+  assert.equal(finalChunk.status, 200)
+  const finished = await finalChunk.json()
+  assert.equal(finished.providerFileId, 'id:dropbox-file')
+  assert.equal(JSON.stringify(finished).includes('dropbox-access'), false)
+  assert.deepEqual(requestedChunks, [{ offset: 256, size: 256 }, { offset: 512, size: 512 }])
 
-  const batchId = 'legacy-dropbox-batch'
-  const jobId = 'legacy-dropbox-job'
-  const now = Date.now()
-  database.prepare('INSERT INTO upload_batches(id, user_id, created_at, status) VALUES (?, ?, ?, ?)')
-    .run(batchId, 'user-a', now, 'Uploading')
-  database.prepare(`
-    INSERT INTO upload_jobs(
-      id, user_id, batch_id, filename, mime_type, file_size, checksum, account_id,
-      group_name, status, bytes_transferred, started_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'Uploading', 0, ?)
-  `).run(jobId, 'user-a', batchId, fileInfo.name, fileInfo.mimeType, fileInfo.size,
-    fileInfo.checksum, account.id, 'test', now)
-  const session = await worker.fetch(makeRequest(`/api/uploads/${jobId}/session`, {
+  const completion = await worker.fetch(makeRequest(`/api/uploads/${job.id}/complete`, {
     method: 'POST',
     session: sessions['user-a'],
+    body: { providerFileId: finished.providerFileId },
   }), env)
-  const responseBody = await session.text()
-  assert.equal(session.status, 503)
-  assert.match(responseBody, /temporarily disabled/)
-  assert.equal(responseBody.includes('dropbox-access'), false)
-
-  const completion = await worker.fetch(makeRequest(`/api/uploads/${jobId}/complete`, {
-    method: 'POST',
-    session: sessions['user-a'],
-    body: { providerFileId: 'dropbox-file-id' },
-  }), env)
-  assert.equal(completion.status, 503)
-  assert.match(await completion.text(), /temporarily disabled/)
+  assert.equal(completion.status, 200, await completion.text())
+  assert.equal(database.prepare('SELECT status FROM upload_jobs WHERE id=?').get(job.id).status, 'Completed')
+  const bootstrap = await worker.fetch(makeRequest('/api/bootstrap', { session: sessions['user-a'] }), env)
+  assert.equal((await bootstrap.json()).directUploadsEnabled, true)
 })
 
 test('refresh-token rotation is preserved and revoked provider tokens require reconnection', async t => {

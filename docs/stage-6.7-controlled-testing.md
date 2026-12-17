@@ -95,9 +95,9 @@ Configure each callback exactly in its provider console and set the matching `*_
 ### Dropbox
 
 - **OAuth:** Dedicated Dropbox app configured for **App Folder** access; set `DROPBOX_CLIENT_ID`, `DROPBOX_CLIENT_SECRET`, `DROPBOX_REDIRECT_URI`.
-- **Requested scopes:** `account_info.read`, `files.content.write`, `files.metadata.read`; avoid broader access.
-- **CORS:** Browser sends upload-session requests to `content.dropboxapi.com`; verify real-browser OPTIONS preflight for start, append and finish and provider responses.
-- **Procedure:** Connect the dedicated test account; sync; upload synthetic small and larger files using the App Folder; verify provider-side content and metadata; test cancel/interruption/resume, preview/download, and disconnect. Confirm browser DevTools show no token in local/session storage, IndexedDB, URLs, referrers, console output, or application logs. The temporary upload token is expected only in request authorization headers held in the active page's memory.
+- **Requested scopes:** `account_info.read`, `files.content.read`, `files.content.write`, `files.metadata.read`; avoid broader access.
+- **CORS:** Browser sends bounded binary chunks to the same-origin Worker, which forwards them to `content.dropboxapi.com`; verify chunk sizes, responses, and resumable offsets.
+- **Procedure:** Connect the dedicated test account; sync; upload synthetic small and larger files using the App Folder; verify provider-side content and metadata; test cancel/interruption/resume, preview/download, and disconnect. Confirm browser DevTools show no Dropbox token or upload-session ID in responses, storage, URLs, referrers, or console output. The Worker holds tokens server-side and encrypts resumable session state.
 
 ## 4. Cloudflare CPU profiling harness
 

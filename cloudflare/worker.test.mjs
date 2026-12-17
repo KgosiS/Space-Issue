@@ -36,7 +36,7 @@ test('health executes a D1 query before reporting readiness', async () => {
     providers: [
       { id: 'google', name: 'Google Drive', enabled: true, configured: false },
       { id: 'onedrive', name: 'Microsoft OneDrive', enabled: true, configured: false },
-      { id: 'dropbox', name: 'Dropbox', enabled: false, configured: false },
+      { id: 'dropbox', name: 'Dropbox', enabled: true, configured: false },
     ],
   })
   assert.equal(response.headers.get('cache-control'), 'no-store')
@@ -211,6 +211,8 @@ test('Worker and Pages Wrangler configs bind the API and keep secrets out of var
   assert.equal(config.vars.APP_BASE_URL, 'https://tlotlang-private-cloud-pages.pages.dev')
   assert.equal(config.vars.GOOGLE_AUTH_REDIRECT_URI, 'https://tlotlang-private-cloud-pages.pages.dev/api/auth/google/callback')
   assert.equal(config.vars.GOOGLE_REDIRECT_URI, 'https://tlotlang-private-cloud-pages.pages.dev/api/oauth/google/callback')
+  assert.equal(config.vars.MICROSOFT_REDIRECT_URI, 'https://tlotlang-private-cloud-pages.pages.dev/api/oauth/onedrive/callback')
+  assert.equal(config.vars.DROPBOX_REDIRECT_URI, 'https://tlotlang-private-cloud-pages.pages.dev/api/oauth/dropbox/callback')
   assert.ok(config.vars.GOOGLE_AUTH_CLIENT_ID)
   assert.equal(config.vars.GOOGLE_CLIENT_ID, config.vars.GOOGLE_AUTH_CLIENT_ID)
   for (const secretName of [
