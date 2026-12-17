@@ -10,7 +10,7 @@ import {
 import './App.css'
 import './StoragePage.css'
 
-type ProviderInfo = { id: string; name: string; configured: boolean }
+type ProviderInfo = { id: string; name: string; enabled: boolean; configured: boolean }
 type Account = {
   id: string; provider: string; providerName: string; email: string; displayName?: string
   storageTotal: number | null; storageUsed: number | null; storageAvailable: number | null
@@ -258,7 +258,10 @@ export default function App() {
   const media = data?.media ?? EMPTY_MEDIA
   const libraryFolders = useMemo(() => [...new Set(media.map(item => item.folder).filter(folder => folder && folder !== '/'))].sort(), [media])
   const jobs = data?.jobs ?? EMPTY_JOBS
-  const connectedAccounts = accounts.filter(account => account.status === 'connected')
+  const enabledProviderIds = new Set(providers.filter(provider => provider.enabled).map(provider => provider.id))
+  const connectedAccounts = accounts.filter(account =>
+    account.status === 'connected' && enabledProviderIds.has(account.provider),
+  )
   const filteredMedia = useMemo(() => media.filter(item => {
     const matchSearch = `${item.filename} ${item.accountEmail} ${item.folder}`.toLowerCase().includes(search.toLowerCase())
     const matchProvider = providerFilter === 'all' || item.provider === providerFilter
@@ -538,6 +541,8 @@ export default function App() {
       loaded => reportProgress(baseOffset + loaded),
     )
 
+    let clearDropboxAuthorization: (() => void) | null = null
+
     try {
       const session = await request<DirectUploadSession>(
         `/api/uploads/${encodeURIComponent(job.id)}/session`,
@@ -656,6 +661,8 @@ export default function App() {
         }
       } else if (session.provider === 'dropbox' && session.sessionUrls && session.accessToken) {
         const authorization = { authorization: `Bearer ${session.accessToken}` }
+        session.accessToken = undefined
+        clearDropboxAuthorization = () => { authorization.authorization = '' }
         const dropboxHeaders = (argument: Record<string, unknown>) => ({
           ...authorization,
           'content-type': 'application/octet-stream',
@@ -763,6 +770,7 @@ export default function App() {
       }
       throw cause
     } finally {
+      clearDropboxAuthorization?.()
       activeUploadXhr.current = null
       activeUploadJobId.current = ''
       setCanCancelDirect(false)
@@ -1123,7 +1131,9 @@ function StoragePage({ providers, accounts, media, defaultUploadAccountId, manag
   providerAction: string; onConnect: (id: string) => void
   onDisconnect: (accountId: string) => void; onDefaultChange: (accountId: string) => void
 }) {
-  const availableAccounts = accounts.filter(account => account.status === 'connected')
+  const availableAccounts = accounts.filter(account =>
+    account.status === 'connected' && providers.some(provider => provider.id === account.provider && provider.enabled),
+  )
   return <div className="storage-page">
     <div className="page-intro"><div><h2>Storage locations</h2><p>Quota and account identity are read from each connected provider. Unavailable figures are not estimated.</p></div></div>
     {managementEnabled && <section className="default-destination">
@@ -1141,21 +1151,23 @@ function StoragePage({ providers, accounts, media, defaultUploadAccountId, manag
     <div className="provider-list">{providers.map(provider => {
       const connected = accounts.filter(account => account.provider === provider.id)
       const activeCount = connected.filter(account => account.status === 'connected').length
-      const connectionLabel = connected.length
+      const connectionLabel = !provider.enabled
+        ? 'Disabled for security'
+        : connected.length
         ? activeCount === connected.length
           ? `${activeCount} connected account${activeCount === 1 ? '' : 's'}`
           : `${activeCount} connected · ${connected.length - activeCount} need attention`
         : provider.configured ? 'Not connected' : 'Not configured on server'
       return <section className="provider-card" key={provider.id}>
         <div className="provider-card-heading"><ProviderIcon provider={provider.id} /><div><h3>{provider.name}</h3><span>{connectionLabel}</span></div>
-          <button className="secondary-button" disabled={!provider.configured} onClick={() => onConnect(provider.id)}>{provider.configured ? <><Plus size={15} /> Connect account</> : 'Setup required'}</button>
+          <button className="secondary-button" disabled={!provider.enabled || !provider.configured} onClick={() => onConnect(provider.id)}>{!provider.enabled ? 'Disabled' : provider.configured ? <><Plus size={15} /> Connect account</> : 'Setup required'}</button>
         </div>
         {connected.map(account => <div className="provider-account" key={account.id}>
           <div className="account-summary">
             <strong>{account.displayName ? `${account.displayName} · ${account.email}` : account.email}</strong>
             <span className={`verified-tag ${account.status === 'connected' ? '' : 'stale'}`}>
               {account.status === 'connected' ? <CheckCircle2 size={13} /> : <CircleAlert size={13} />}
-              {account.status === 'connected' ? (account.figuresVerified ? 'Connected · verified' : 'Connected · sync required') : account.status === 'reconnect_required' ? 'Reconnect required' : 'Sync unavailable'}
+              {!provider.enabled ? 'Provider disabled' : account.status === 'connected' ? (account.figuresVerified ? 'Connected · verified' : 'Connected · sync required') : account.status === 'reconnect_required' ? 'Reconnect required' : 'Sync unavailable'}
             </span>
           </div>
           <div className="quota">
@@ -1170,7 +1182,7 @@ function StoragePage({ providers, accounts, media, defaultUploadAccountId, manag
           {managementEnabled && <div className="provider-account-actions">
             <button
               className="secondary-button"
-              disabled={account.status !== 'connected' || defaultUploadAccountId === account.id || providerAction !== ''}
+              disabled={!provider.enabled || account.status !== 'connected' || defaultUploadAccountId === account.id || providerAction !== ''}
               onClick={() => onDefaultChange(account.id)}
             >{defaultUploadAccountId === account.id ? 'Default destination' : 'Set as default'}</button>
             <button

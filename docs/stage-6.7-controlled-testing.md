@@ -80,7 +80,7 @@ Configure each callback exactly in its provider console and set the matching `*_
 ### Google Drive
 
 - **OAuth:** Dedicated Google OAuth client; set `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URI`.
-- **Requested scopes:** `drive.file`, `drive.about.readonly`, `userinfo.email` (the application requests their full Google scope URLs).
+- **Requested scopes:** `drive.file`, `drive.metadata.readonly`, `userinfo.email` (the application requests their full Google scope URLs).
 - **CORS:** Browser sends resumable `PUT` requests to `www.googleapis.com`; verify actual OPTIONS preflight, `Content-Range`, chunk acceptance, and exposed `Range` header in a real browser. Static CSP currently permits Google API connections. Provider CORS is not controlled by this app.
 - **Procedure:** Connect test account; sync quota; upload a small synthetic image and larger harmless file; verify provider-side name/size and app metadata; reload/reselect the exact same file and test resume; cancel a separate upload; test preview/download and disconnect the test account. Verify provider-side state after cancellation; cancellation may leave a provider session until expiry.
 - **Refresh:** Let a test token approach expiry or use a provider-supported revocation/re-consent flow. Confirm sync/upload refresh behavior without logging or copying tokens.

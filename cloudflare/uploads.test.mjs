@@ -314,11 +314,11 @@ test('upload planning uses a D1-backed per-session rate limit shared across requ
   assert.equal(fakeCookieLimit.status, 429)
 })
 
-test('Google Drive, OneDrive, and Dropbox session state is tenant-scoped and completion is provider-verified', async t => {
+test('Google Drive and OneDrive upload sessions are tenant-scoped and completion is provider-verified', async t => {
   const { env, database, sessions } = await createFixture()
   t.after(() => database.close())
   const accounts = {}
-  for (const provider of ['google', 'onedrive', 'dropbox']) {
+  for (const provider of ['google', 'onedrive']) {
     accounts[provider] = await addAccount(database, { id: `${provider}-account`, provider })
   }
   const providers = {
@@ -351,7 +351,7 @@ test('Google Drive, OneDrive, and Dropbox session state is tenant-scoped and com
     throw new Error(`Unexpected mocked provider request: ${url.href}`)
   })
 
-  for (const provider of ['google', 'onedrive', 'dropbox']) {
+  for (const provider of ['google', 'onedrive']) {
     const job = await makeUploadJob(env, sessions['user-a'], {
       ...file(providers[provider].name, providers[provider].checksum, accounts[provider].id),
     })
@@ -370,34 +370,10 @@ test('Google Drive, OneDrive, and Dropbox session state is tenant-scoped and com
       assert.equal(session.fragmentSize % (320 * 1024), 0)
       assert.ok(session.fragmentSize < 60 * 1024 * 1024)
     }
-    if (provider === 'dropbox') {
-      assert.equal(session.accessToken, 'dropbox-access')
-      assert.equal(session.tokenStorage, 'memory-only')
-      assert.equal('refreshToken' in session, false)
-      assert.equal(JSON.stringify(session).includes('dropbox-refresh'), false)
-      assert.equal(Object.keys(session.sessionUrls).length, 3)
-      const progress = await worker.fetch(makeRequest(`/api/uploads/${job.id}/progress`, {
-        method: 'POST',
-        session: sessions['user-a'],
-        body: { bytesTransferred: 512, sessionId: 'dropbox-session-id-123' },
-      }), env)
-      assert.equal(progress.status, 200)
-    }
-
     const persistedSession = database.prepare('SELECT session_data FROM upload_jobs WHERE id=?').get(job.id)?.session_data
-    if (provider !== 'dropbox') {
-      assert.ok(persistedSession)
-      assert.equal(persistedSession.includes('google-session'), false)
-      assert.equal(persistedSession.includes('onedrive-session'), false)
-    }
-    if (provider === 'dropbox') {
-      const encryptedSession = database.prepare('SELECT session_data FROM upload_jobs WHERE id=?').get(job.id).session_data
-      assert.equal(encryptedSession.includes('dropbox-session-id-123'), false)
-      const decryptedSession = await decryptProviderToken(encryptedSession, encryptionKey)
-      assert.equal(decryptedSession.provider, 'dropbox')
-      assert.equal(decryptedSession.sessionId, 'dropbox-session-id-123')
-      assert.ok(decryptedSession.expiresAt > Date.now())
-    }
+    assert.ok(persistedSession)
+    assert.equal(persistedSession.includes('google-session'), false)
+    assert.equal(persistedSession.includes('onedrive-session'), false)
 
     const completed = await worker.fetch(makeRequest(`/api/uploads/${job.id}/complete`, {
       method: 'POST',
@@ -416,7 +392,70 @@ test('Google Drive, OneDrive, and Dropbox session state is tenant-scoped and com
   assert.equal(data.directUploadsEnabled, true)
   assert.equal(JSON.stringify(data).includes('dropbox-access'), false)
   assert.equal(JSON.stringify(data).includes('dropbox-refresh'), false)
-  assert.equal(database.prepare('SELECT COUNT(*) AS count FROM media WHERE user_id=?').get('user-a').count, 3)
+  assert.equal(database.prepare('SELECT COUNT(*) AS count FROM media WHERE user_id=?').get('user-a').count, 2)
+})
+
+test('Dropbox connections and direct uploads are disabled without exposing access tokens', async t => {
+  const { env, database, sessions } = await createFixture()
+  t.after(() => database.close())
+  const account = await addAccount(database, { id: 'dropbox-account', provider: 'dropbox' })
+  const checksum = 'a'.repeat(64)
+  const fileInfo = file('dropbox-photo.jpg', checksum, account.id)
+
+  const plan = await worker.fetch(makeRequest('/api/uploads/plan', {
+    method: 'POST',
+    session: sessions['user-a'],
+    body: { files: [{ ...fileInfo, clientId: 'dropbox-file' }] },
+  }), env)
+  assert.equal(plan.status, 200)
+  const planBody = await plan.json()
+  assert.equal(planBody.jobs[0].accepted, false)
+  assert.match(planBody.jobs[0].error, /temporarily disabled/)
+
+  const batch = await worker.fetch(makeRequest('/api/uploads/batches', {
+    method: 'POST',
+    session: sessions['user-a'],
+    body: { files: [{ ...fileInfo, groupName: '' }] },
+  }), env)
+  assert.equal(batch.status, 503)
+  assert.match(await batch.text(), /temporarily disabled/)
+  assert.equal(database.prepare('SELECT COUNT(*) AS count FROM upload_jobs').get().count, 0)
+
+  const defaultDestination = await worker.fetch(makeRequest('/api/preferences/upload-destination', {
+    method: 'PUT',
+    session: sessions['user-a'],
+    body: { accountId: account.id },
+  }), env)
+  assert.equal(defaultDestination.status, 409)
+
+  const batchId = 'legacy-dropbox-batch'
+  const jobId = 'legacy-dropbox-job'
+  const now = Date.now()
+  database.prepare('INSERT INTO upload_batches(id, user_id, created_at, status) VALUES (?, ?, ?, ?)')
+    .run(batchId, 'user-a', now, 'Uploading')
+  database.prepare(`
+    INSERT INTO upload_jobs(
+      id, user_id, batch_id, filename, mime_type, file_size, checksum, account_id,
+      group_name, status, bytes_transferred, started_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'Uploading', 0, ?)
+  `).run(jobId, 'user-a', batchId, fileInfo.name, fileInfo.mimeType, fileInfo.size,
+    fileInfo.checksum, account.id, 'test', now)
+  const session = await worker.fetch(makeRequest(`/api/uploads/${jobId}/session`, {
+    method: 'POST',
+    session: sessions['user-a'],
+  }), env)
+  const responseBody = await session.text()
+  assert.equal(session.status, 503)
+  assert.match(responseBody, /temporarily disabled/)
+  assert.equal(responseBody.includes('dropbox-access'), false)
+
+  const completion = await worker.fetch(makeRequest(`/api/uploads/${jobId}/complete`, {
+    method: 'POST',
+    session: sessions['user-a'],
+    body: { providerFileId: 'dropbox-file-id' },
+  }), env)
+  assert.equal(completion.status, 503)
+  assert.match(await completion.text(), /temporarily disabled/)
 })
 
 test('refresh-token rotation is preserved and revoked provider tokens require reconnection', async t => {
@@ -426,7 +465,6 @@ test('refresh-token rotation is preserved and revoked provider tokens require re
   for (const [provider, refreshToken] of [
     ['google', 'google-old-refresh'],
     ['onedrive', 'onedrive-old-refresh'],
-    ['dropbox', 'dropbox-old-refresh'],
   ]) {
     tokens[provider] = await addAccount(database, {
       id: `${provider}-account`,
@@ -435,8 +473,8 @@ test('refresh-token rotation is preserved and revoked provider tokens require re
     })
   }
   const revoked = await addAccount(database, {
-    id: 'revoked-dropbox',
-    provider: 'dropbox',
+    id: 'revoked-google',
+    provider: 'google',
     token: { access_token: 'expired', refresh_token: 'revoked-refresh', expires_at: Date.now() - 1 },
   })
   database.prepare(`
@@ -472,7 +510,7 @@ test('refresh-token rotation is preserved and revoked provider tokens require re
     throw new Error(`Unexpected mocked provider request: ${url.href}`)
   })
 
-  for (const provider of ['google', 'onedrive', 'dropbox']) {
+  for (const provider of ['google', 'onedrive']) {
     const job = await makeUploadJob(env, sessions['user-a'], {
       ...file(`${provider}.jpg`, `${provider.length}`.repeat(64), tokens[provider].id),
     })
@@ -482,13 +520,8 @@ test('refresh-token rotation is preserved and revoked provider tokens require re
     }), env)
     assert.equal(response.status, 200)
     const result = await response.json()
-    if (provider === 'dropbox') {
-      assert.equal(result.accessToken, 'fresh-dropbox')
-      assert.equal(JSON.stringify(result).includes('dropbox-old-refresh'), false)
-    } else {
-      assert.equal(JSON.stringify(result).includes('fresh-google'), false)
-      assert.equal(JSON.stringify(result).includes('fresh-onedrive'), false)
-    }
+    assert.equal(JSON.stringify(result).includes('fresh-google'), false)
+    assert.equal(JSON.stringify(result).includes('fresh-onedrive'), false)
   }
 
   const googleToken = await decryptProviderToken(

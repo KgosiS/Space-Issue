@@ -1,7 +1,7 @@
 import { authenticate, jsonResponse, rateLimit, requireCsrf } from './auth.js'
 import { constantTimeEqual, randomToken, sha256Hex } from './auth-crypto.js'
 import { decryptProviderToken, encryptProviderToken, hasValidEncryptionKey } from './provider-crypto.js'
-import { callbackIsValid, getProviderConfig, providerName } from './provider-config.js'
+import { callbackIsValid, getProviderConfig, providerEnabled, providerName } from './provider-config.js'
 
 const oauthStateLifetimeMs = 10 * 60 * 1000
 const refreshLeewayMs = 60 * 1000
@@ -80,7 +80,8 @@ async function parseJson(request) {
 
 function configIsReady(provider, env) {
   const config = getProviderConfig(provider, env)
-  return Boolean(config?.clientId && config.clientSecret && config.redirectUri && hasValidEncryptionKey(env))
+  return providerEnabled(provider) &&
+    Boolean(config?.clientId && config.clientSecret && config.redirectUri && hasValidEncryptionKey(env))
 }
 
 export async function providerJson(url, init = {}) {
@@ -198,6 +199,7 @@ async function startOAuth(request, env, provider) {
   const auth = await authenticate(request, env)
   if (auth.response) return auth.response
   if (!await requireCsrf(request, auth.session)) return jsonResponse(403, { error: 'CSRF validation failed' })
+  if (!providerEnabled(provider)) return jsonResponse(503, { error: `${providerName(provider)} is temporarily disabled` })
   if (!configIsReady(provider, env)) return jsonResponse(503, { error: `${providerName(provider)} is not configured` })
   if (!callbackIsValid(provider, env, request.url)) {
     return jsonResponse(503, { error: `${providerName(provider)} callback URL is not configured for this application origin` })
@@ -229,6 +231,9 @@ async function startOAuth(request, env, provider) {
 }
 
 async function completeOAuth(request, env, provider) {
+  if (!providerEnabled(provider)) {
+    return clearOAuthCookie(redirectToApp(request, env, 'storage_error', 'provider_failed'), provider, request)
+  }
   const url = new URL(request.url)
   const state = url.searchParams.get('state') ?? ''
   const cookieState = cookieValue(request, oauthCookieName(provider))
@@ -704,10 +709,11 @@ async function setDefaultDestination(request, env) {
     return jsonResponse(400, { error: 'Choose a connected storage account or clear the default' })
   }
   if (accountId !== null) {
-    const account = await env.DB.prepare('SELECT status FROM accounts WHERE user_id=? AND id=?')
+    const account = await env.DB.prepare('SELECT status, provider FROM accounts WHERE user_id=? AND id=?')
       .bind(auth.user.id, accountId).first()
     if (!account) return jsonResponse(400, { error: 'Storage account is not connected to this user' })
     if (account.status !== 'connected') return jsonResponse(409, { error: 'Reconnect this storage account before selecting it' })
+    if (!providerEnabled(account.provider)) return jsonResponse(409, { error: `${providerName(account.provider)} is temporarily disabled` })
   }
   const now = Date.now()
   await env.DB.prepare(`

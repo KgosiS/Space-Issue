@@ -1,7 +1,7 @@
 import { authenticate, jsonResponse, rateLimit, requireCsrf } from './auth.js'
 import { randomToken } from './auth-crypto.js'
 import { decryptProviderToken, encryptProviderToken } from './provider-crypto.js'
-import { getProviderConfig, providerName } from './provider-config.js'
+import { getProviderConfig, providerEnabled, providerName } from './provider-config.js'
 import {
   markAccountStatus,
   ProviderError,
@@ -189,6 +189,17 @@ async function planUploads(request, env) {
       continue
     }
     const config = getProviderConfig(account.provider, env)
+    if (!providerEnabled(account.provider)) {
+      jobs.push({
+        clientId: String(file.clientId ?? ''),
+        filename: file.name,
+        size: file.size,
+        checksum,
+        accepted: false,
+        error: `${providerName(account.provider)} uploads are temporarily disabled.`,
+      })
+      continue
+    }
     if (!config?.clientId || !config.clientSecret || !config.redirectUri) {
       jobs.push({
         clientId: String(file.clientId ?? ''),
@@ -256,6 +267,9 @@ async function createBatch(request, env) {
     const account = accounts.get(file.accountId)
     if (!account || account.status !== 'connected') {
       return jsonResponse(409, { error: `Selected destination for ${file.name} is not connected to this user` })
+    }
+    if (!providerEnabled(account.provider)) {
+      return jsonResponse(503, { error: `${providerName(account.provider)} uploads are temporarily disabled` })
     }
     const config = getProviderConfig(account.provider, env)
     if (!config?.clientId || !config.clientSecret || !config.redirectUri) {
@@ -393,6 +407,9 @@ async function getUploadSession(request, env, jobId) {
   }
   if (job.account_status !== 'connected') {
     return jsonResponse(409, { error: 'Reconnect the selected storage account before resuming this upload' })
+  }
+  if (!providerEnabled(job.provider)) {
+    return jsonResponse(503, { error: `${providerName(job.provider)} uploads are temporarily disabled` })
   }
 
   try {
@@ -616,6 +633,9 @@ async function completeUpload(request, env, jobId, useStoredReference = false) {
   }
   if (job.account_status !== 'connected') {
     return jsonResponse(409, { error: 'Reconnect the selected storage account before verifying this upload' })
+  }
+  if (!providerEnabled(job.provider)) {
+    return jsonResponse(503, { error: `${providerName(job.provider)} uploads are temporarily disabled` })
   }
 
   try {

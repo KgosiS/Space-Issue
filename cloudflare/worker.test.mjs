@@ -34,9 +34,9 @@ test('health executes a D1 query before reporting readiness', async () => {
     googleAuthConfigured: false,
     encryptionConfigured: false,
     providers: [
-      { id: 'google', name: 'Google Drive', configured: false },
-      { id: 'onedrive', name: 'Microsoft OneDrive', configured: false },
-      { id: 'dropbox', name: 'Dropbox', configured: false },
+      { id: 'google', name: 'Google Drive', enabled: true, configured: false },
+      { id: 'onedrive', name: 'Microsoft OneDrive', enabled: true, configured: false },
+      { id: 'dropbox', name: 'Dropbox', enabled: false, configured: false },
     ],
   })
   assert.equal(response.headers.get('cache-control'), 'no-store')
@@ -196,7 +196,7 @@ test('Pages API function returns JSON errors if the Service Binding is unavailab
   }
 })
 
-test('Worker and Pages Wrangler configs bind the API and keep beta URLs non-secret', async () => {
+test('Worker and Pages Wrangler configs bind the API and keep secrets out of vars', async () => {
   const config = JSON.parse(await readFile(new URL('../wrangler.worker.jsonc', import.meta.url), 'utf8'))
   const [database] = config.d1_databases ?? []
   const pages = JSON.parse(await readFile(new URL('../wrangler.jsonc', import.meta.url), 'utf8'))
@@ -207,12 +207,12 @@ test('Worker and Pages Wrangler configs bind the API and keep beta URLs non-secr
   assert.match(database?.database_id ?? '', /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i)
   assert.equal(database?.migrations_dir, 'migrations')
   assert.deepEqual(config.triggers?.crons, ['37 3 * * *'])
-  assert.deepEqual(config.vars, {
-    AUTH_MODE: 'google-only-beta',
-    APP_BASE_URL: 'https://tlotlang-private-cloud-pages.pages.dev',
-    GOOGLE_AUTH_REDIRECT_URI: 'https://tlotlang-private-cloud-pages.pages.dev/api/auth/google/callback',
-    GOOGLE_REDIRECT_URI: 'https://tlotlang-private-cloud-pages.pages.dev/api/oauth/google/callback',
-  })
+  assert.equal(config.vars.AUTH_MODE, 'google-only-beta')
+  assert.equal(config.vars.APP_BASE_URL, 'https://tlotlang-private-cloud-pages.pages.dev')
+  assert.equal(config.vars.GOOGLE_AUTH_REDIRECT_URI, 'https://tlotlang-private-cloud-pages.pages.dev/api/auth/google/callback')
+  assert.equal(config.vars.GOOGLE_REDIRECT_URI, 'https://tlotlang-private-cloud-pages.pages.dev/api/oauth/google/callback')
+  assert.ok(config.vars.GOOGLE_AUTH_CLIENT_ID)
+  assert.equal(config.vars.GOOGLE_CLIENT_ID, config.vars.GOOGLE_AUTH_CLIENT_ID)
   for (const secretName of [
     'GOOGLE_AUTH_CLIENT_SECRET',
     'GOOGLE_CLIENT_SECRET',

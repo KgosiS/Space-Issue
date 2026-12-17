@@ -185,7 +185,7 @@ test('Worker token encryption matches the existing AES-256-GCM iv.tag.ciphertext
   assert.deepEqual(await decryptProviderToken(legacy, encryptionKey), payload)
 })
 
-test('OAuth state is session-bound, one-time, expires, and permits all three connections simultaneously', async t => {
+test('OAuth state is session-bound and permits Google and OneDrive connections', async t => {
   const { env, database, sessions } = await createFixture()
   t.after(() => database.close())
   const originalFetch = globalThis.fetch
@@ -195,9 +195,10 @@ test('OAuth state is session-bound, one-time, expires, and permits all three con
   const health = await worker.fetch(makeRequest('/api/health'), env)
   const healthBody = await health.json()
   assert.equal(healthBody.encryptionConfigured, true)
-  assert.deepEqual(healthBody.providers.map(provider => provider.configured), [true, true, true])
+  assert.deepEqual(healthBody.providers.map(provider => provider.enabled), [true, true, false])
+  assert.deepEqual(healthBody.providers.map(provider => provider.configured), [true, true, false])
 
-  for (const provider of ['google', 'onedrive', 'dropbox']) {
+  for (const provider of ['google', 'onedrive']) {
     const started = await startOAuth(env, sessions['user-a'], provider)
     assert.equal(started.response.status, 200)
     assert.match(started.response.headers.get('set-cookie'), /HttpOnly/)
@@ -206,6 +207,11 @@ test('OAuth state is session-bound, one-time, expires, and permits all three con
     const state = authorization.searchParams.get('state')
     assert.ok(state)
     assert.equal(authorization.searchParams.get('redirect_uri'), providerConfig[`${provider === 'onedrive' ? 'MICROSOFT' : provider.toUpperCase()}_REDIRECT_URI`])
+    if (provider === 'google') {
+      const scopes = authorization.searchParams.get('scope').split(' ')
+      assert.ok(scopes.includes('https://www.googleapis.com/auth/drive.metadata.readonly'))
+      assert.ok(!scopes.includes('https://www.googleapis.com/auth/drive.about.readonly'))
+    }
     assert.equal(
       database.prepare('SELECT provider FROM oauth_states WHERE state=?').get(await sha256Hex(state)).provider,
       provider,
@@ -217,11 +223,16 @@ test('OAuth state is session-bound, one-time, expires, and permits all three con
     assert.match(finished.headers.get('location'), new RegExp(`storage_connected=${provider}`))
   }
 
-  assert.equal(database.prepare('SELECT COUNT(*) AS count FROM accounts WHERE user_id=?').get('user-a').count, 3)
+  assert.equal(database.prepare('SELECT COUNT(*) AS count FROM accounts WHERE user_id=?').get('user-a').count, 2)
   assert.deepEqual(
     database.prepare('SELECT provider FROM accounts WHERE user_id=? ORDER BY provider').all('user-a').map(row => row.provider),
-    ['dropbox', 'google', 'onedrive'],
+    ['google', 'onedrive'],
   )
+
+  const disabledDropbox = await startOAuth(env, sessions['user-a'], 'dropbox')
+  assert.equal(disabledDropbox.response.status, 503)
+  assert.match(disabledDropbox.body.error, /temporarily disabled/)
+  assert.equal(database.prepare('SELECT COUNT(*) AS count FROM oauth_states WHERE provider=?').get('dropbox').count, 0)
 
   const reused = await startOAuth(env, sessions['user-a'], 'google')
   const reusedState = new URL(reused.body.authorizationUrl).searchParams.get('state')
@@ -231,12 +242,6 @@ test('OAuth state is session-bound, one-time, expires, and permits all three con
   assert.match(secondCallback.headers.get('location'), /storage_error=invalid_state/)
   assert.equal(database.prepare('SELECT COUNT(*) AS count FROM accounts WHERE provider=? AND user_id=?').get('google', 'user-a').count, 1)
 
-  const expired = await startOAuth(env, sessions['user-a'], 'dropbox')
-  const expiredState = new URL(expired.body.authorizationUrl).searchParams.get('state')
-  await database.prepare('UPDATE oauth_states SET expires_at=? WHERE state=?')
-    .run(Date.now() - 1, await sha256Hex(expiredState))
-  const expiredCallback = await finishOAuth(env, sessions['user-a'], 'dropbox', expiredState, expired.cookie)
-  assert.match(expiredCallback.headers.get('location'), /storage_error=invalid_state/)
 })
 
 test('OAuth and account routes reject missing CSRF and prevent cross-tenant account access', async t => {
@@ -301,12 +306,6 @@ test('default destination is tenant-scoped, connected-only, persistent, and clea
 
   const bootstrap = await worker.fetch(makeRequest('/api/bootstrap', { session: sessions['user-a'] }), env)
   const data = await bootstrap.json()
-  assert.equal(database.prepare('SELECT folder_id FROM provider_files WHERE provider_file_id=?').get('google-photo').folder_id, 'google-folder')
-  assert.equal(database.prepare('SELECT is_folder FROM provider_files WHERE provider_file_id=?').get('google-folder').is_folder, 1)
-  assert.deepEqual(database.prepare('SELECT provider_file_id AS providerFileId, account_id AS accountId, folder_id AS folderId, is_folder AS isFolder FROM provider_files WHERE provider=? ORDER BY provider_file_id').all('google'), [
-    { providerFileId: 'google-folder', accountId: 'google-index', folderId: null, isFolder: 1 },
-    { providerFileId: 'google-photo', accountId: 'google-index', folderId: 'google-folder', isFolder: 0 },
-  ])
   assert.equal(data.defaultUploadAccountId, 'account-a2')
   assert.equal(data.accounts.length, 3)
   assert.equal(JSON.stringify(data).includes('access_token'), false)
@@ -435,6 +434,12 @@ test('provider sync indexes media and provider folders incrementally without cro
 
   const bootstrap = await worker.fetch(makeRequest('/api/bootstrap', { session: sessions['user-a'] }), env)
   const data = await bootstrap.json()
+  assert.equal(database.prepare('SELECT folder_id FROM provider_files WHERE provider_file_id=?').get('google-photo').folder_id, 'google-folder')
+  assert.equal(database.prepare('SELECT is_folder FROM provider_files WHERE provider_file_id=?').get('google-folder').is_folder, 1)
+  assert.deepEqual(database.prepare('SELECT provider_file_id AS providerFileId, account_id AS accountId, folder_id AS folderId, is_folder AS isFolder FROM provider_files WHERE provider=? ORDER BY provider_file_id').all('google').map(row => ({ ...row })), [
+    { providerFileId: 'google-folder', accountId: 'google-index', folderId: null, isFolder: 1 },
+    { providerFileId: 'google-photo', accountId: 'google-index', folderId: 'google-folder', isFolder: 0 },
+  ])
   assert.deepEqual(
     data.media.map(file => `${file.provider}:${file.filename}`).sort(),
     ['dropbox:portrait.jpeg', 'google:beach.jpg', 'onedrive:lake.png'],

@@ -11,7 +11,6 @@ const definitions = {
     scopes: [
       'https://www.googleapis.com/auth/drive.file',
       'https://www.googleapis.com/auth/drive.metadata.readonly',
-      'https://www.googleapis.com/auth/drive.about.readonly',
       'https://www.googleapis.com/auth/userinfo.email',
     ],
     maxFileBytes: 5 * 1024 ** 4,
@@ -38,6 +37,12 @@ const definitions = {
   },
 }
 
+const disabledProviders = new Set(['dropbox'])
+
+export function providerEnabled(provider) {
+  return !disabledProviders.has(provider)
+}
+
 export function getProviderConfig(provider, env) {
   const definition = definitions[provider]
   if (!definition) return null
@@ -57,10 +62,12 @@ export function providerSummary(env) {
   const encryptionConfigured = hasValidEncryptionKey(env)
   return Object.entries(definitions).map(([id, definition]) => {
     const config = getProviderConfig(id, env)
+    const enabled = providerEnabled(id)
     return {
       id,
       name: definition.name,
-      configured: Boolean(config.clientId && config.clientSecret && config.redirectUri && encryptionConfigured),
+      enabled,
+      configured: enabled && Boolean(config.clientId && config.clientSecret && config.redirectUri && encryptionConfigured),
     }
   })
 }

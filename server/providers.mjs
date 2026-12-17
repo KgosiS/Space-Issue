@@ -8,7 +8,7 @@ const providerConfig = {
     redirectUri: process.env.GOOGLE_REDIRECT_URI,
     authorizationUrl: 'https://accounts.google.com/o/oauth2/v2/auth',
     tokenUrl: 'https://oauth2.googleapis.com/token',
-    scopes: ['https://www.googleapis.com/auth/drive.file', 'https://www.googleapis.com/auth/drive.about.readonly', 'https://www.googleapis.com/auth/userinfo.email'],
+    scopes: ['https://www.googleapis.com/auth/drive.file', 'https://www.googleapis.com/auth/drive.metadata.readonly', 'https://www.googleapis.com/auth/userinfo.email'],
     maxFileSize: 5 * 1024 ** 4,
   },
   onedrive: {
