@@ -189,7 +189,13 @@ test('OAuth state is session-bound and permits all configured storage providers'
   const { env, database, sessions } = await createFixture()
   t.after(() => database.close())
   const originalFetch = globalThis.fetch
-  globalThis.fetch = async (input, init) => mockOAuthProvider(new URL(String(input)), init ?? {})
+  globalThis.fetch = async (input, init) => {
+    const url = new URL(String(input))
+    if (url.hostname === 'login.microsoftonline.com') {
+      assert.equal(url.pathname, '/common/oauth2/v2.0/token')
+    }
+    return mockOAuthProvider(url, init ?? {})
+  }
   t.after(() => { globalThis.fetch = originalFetch })
 
   const health = await worker.fetch(makeRequest('/api/health'), env)
@@ -211,6 +217,12 @@ test('OAuth state is session-bound and permits all configured storage providers'
       const scopes = authorization.searchParams.get('scope').split(' ')
       assert.ok(scopes.includes('https://www.googleapis.com/auth/drive.metadata.readonly'))
       assert.ok(!scopes.includes('https://www.googleapis.com/auth/drive.about.readonly'))
+    }
+    if (provider === 'onedrive') {
+      assert.equal(authorization.searchParams.get('client_id'), providerConfig.MICROSOFT_CLIENT_ID)
+      assert.equal(authorization.origin + authorization.pathname, 'https://login.microsoftonline.com/common/oauth2/v2.0/authorize')
+      assert.equal(authorization.searchParams.get('response_type'), 'code')
+      assert.deepEqual(authorization.searchParams.get('scope').split(' '), ['offline_access', 'User.Read', 'Files.ReadWrite'])
     }
     if (provider === 'dropbox') {
       assert.equal(authorization.searchParams.get('token_access_type'), 'offline')

@@ -150,7 +150,7 @@ The same Web application client ID/secret can be assigned to both sign-in and Dr
 
 #### Microsoft OneDrive and Dropbox OAuth setup
 
-- **Microsoft OneDrive:** Register an app that supports personal Microsoft accounts, add the production callback `https://tlotlang-private-cloud-pages.pages.dev/api/oauth/onedrive/callback` as a Web redirect URI, and grant delegated `User.Read` and `Files.ReadWrite` permissions. The flow requests `offline_access` for refresh tokens. This implementation currently uses Microsoft's `consumers` authority and does not support work/school-only tenants.
+- **Microsoft OneDrive:** Register an app that supports personal Microsoft accounts (for example, **Accounts in any organizational directory and personal Microsoft accounts**), add the production callback `https://tlotlang-private-cloud-pages.pages.dev/api/oauth/onedrive/callback` as a Web redirect URI, and grant delegated `User.Read` and `Files.ReadWrite` permissions. The flow uses Microsoft's `common` authority and requests `offline_access` for refresh tokens.
 - **Dropbox:** Create a scoped-access **App Folder** app, add `https://tlotlang-private-cloud-pages.pages.dev/api/oauth/dropbox/callback` as its OAuth redirect URI, and enable `account_info.read`, `files.metadata.read`, `files.content.read`, and `files.content.write`. App Folder access limits listing, preview, upload, and delete operations to the app's folder.
 
 Set each app's client ID in `wrangler.worker.jsonc` and client secret as a Worker secret. Keep the corresponding callback URI in `wrangler.worker.jsonc` and the provider console identical. After configuration, connect a dedicated test account and verify sync, upload, preview/download, and disconnect before relying on the integration.
