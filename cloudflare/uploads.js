@@ -125,12 +125,32 @@ async function loadOwnedAccounts(userId, accountIds, env) {
   for (const group of chunks(uniqueIds, accountQueryChunkSize)) {
     const placeholders = group.map(() => '?').join(',')
     const rows = await env.DB.prepare(`
-      SELECT id, user_id, provider, email, status FROM accounts
+      SELECT id, user_id, provider, email, status, storage_available, last_synced_at FROM accounts
       WHERE user_id=? AND id IN (${placeholders})
     `).bind(userId, ...group).all()
     for (const account of rows.results ?? []) accounts.set(account.id, account)
   }
   return accounts
+}
+
+async function loadReservedUploadBytes(userId, env) {
+  const rows = await env.DB.prepare(`
+    SELECT upload_jobs.account_id, SUM(upload_jobs.file_size) AS reserved_bytes
+    FROM upload_jobs
+    JOIN accounts ON accounts.id=upload_jobs.account_id AND accounts.user_id=upload_jobs.user_id
+    WHERE upload_jobs.user_id=? AND (
+      upload_jobs.status IN ('Preparing', 'Uploading', 'Verifying', 'Retrying', 'Paused') OR
+      (upload_jobs.status='Completed' AND upload_jobs.completed_at > accounts.last_synced_at)
+    )
+    GROUP BY upload_jobs.account_id
+  `).bind(userId).all()
+  return new Map((rows.results ?? []).map(row => [row.account_id, Number(row.reserved_bytes)]))
+}
+
+function accountAvailableBytes(account, reservedBytes) {
+  if (!account?.last_synced_at || !Number.isSafeInteger(account.storage_available) ||
+    account.storage_available < 0) return null
+  return Math.max(0, account.storage_available - (reservedBytes.get(account.id) ?? 0))
 }
 
 async function planUploads(request, env) {
@@ -159,6 +179,8 @@ async function planUploads(request, env) {
     body.files.map(file => file.checksum.toLowerCase()),
     env,
   )
+  const reservedBytes = await loadReservedUploadBytes(auth.user.id, env)
+  const plannedBytes = new Map()
   const seen = new Set()
   const jobs = []
   for (const file of body.files) {
@@ -223,6 +245,31 @@ async function planUploads(request, env) {
       })
       continue
     }
+    const availableBytes = accountAvailableBytes(account, reservedBytes)
+    if (availableBytes === null) {
+      jobs.push({
+        clientId: String(file.clientId ?? ''),
+        filename: file.name,
+        size: file.size,
+        checksum,
+        accepted: false,
+        error: 'Storage quota is unavailable. Sync this storage account before uploading.',
+      })
+      continue
+    }
+    const alreadyPlanned = plannedBytes.get(account.id) ?? 0
+    if (file.size > availableBytes - alreadyPlanned) {
+      jobs.push({
+        clientId: String(file.clientId ?? ''),
+        filename: file.name,
+        size: file.size,
+        checksum,
+        accepted: false,
+        error: `Not enough verified storage space on ${providerName(account.provider)}.`,
+      })
+      continue
+    }
+    plannedBytes.set(account.id, alreadyPlanned + file.size)
     jobs.push({
       clientId: String(file.clientId ?? ''),
       filename: file.name,
@@ -264,6 +311,8 @@ async function createBatch(request, env) {
     seen.add(checksum)
   }
   const accounts = await loadOwnedAccounts(auth.user.id, body.files.map(file => file.accountId), env)
+  const reservedBytes = await loadReservedUploadBytes(auth.user.id, env)
+  const requestedBytes = new Map()
   for (const file of body.files) {
     const account = accounts.get(file.accountId)
     if (!account || account.status !== 'connected') {
@@ -277,12 +326,23 @@ async function createBatch(request, env) {
       return jsonResponse(503, { error: `${providerName(account.provider)} is not configured on the API` })
     }
     if (file.size > config.maxFileBytes) return jsonResponse(413, { error: `${file.name} exceeds the provider upload limit` })
+    requestedBytes.set(account.id, (requestedBytes.get(account.id) ?? 0) + file.size)
     files.push({
       ...file,
       checksum: file.checksum.toLowerCase(),
       groupName: typeof file.groupName === 'string' ? file.groupName.slice(0, 100) : '',
       account,
     })
+  }
+  for (const [accountId, size] of requestedBytes) {
+    const account = accounts.get(accountId)
+    const availableBytes = accountAvailableBytes(account, reservedBytes)
+    if (availableBytes === null) {
+      return jsonResponse(409, { error: 'Storage quota is unavailable. Sync the selected storage account before uploading.' })
+    }
+    if (size > availableBytes) {
+      return jsonResponse(409, { error: `Not enough verified storage space on ${providerName(account.provider)}.` })
+    }
   }
 
   const batchId = randomToken(16)

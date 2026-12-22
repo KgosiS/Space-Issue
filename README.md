@@ -35,7 +35,7 @@ For an existing single-owner database, back it up before migration and set `OWNE
 
 - Provider connections and OAuth refresh tokens are stored in SQLite; token data is encrypted with AES-256-GCM.
 - Login uses a provisioned scrypt password hash, rate limiting, HTTP-only `SameSite=Strict` session cookies, CSRF checks, and a 12-hour session.
-- The allocation preview refreshes actual provider quota and rejects unavailable accounts, insufficient quota, unsupported file types, and files over the configured server/provider limit.
+- Selected images and videos show local previews and total selected size against the default destination's verified free space. The allocation preview rejects unavailable quotas and insufficient space, and the API rechecks capacity when a batch is created.
 - Uploads are hashed locally in chunks and checked again by the server. Provider resumable/chunked upload APIs are used; file records appear only after the provider returns a file reference and a metadata/size verification succeeds.
 - Upload jobs, destination choices, provider file IDs, checksums, and verified file records are persisted in SQLite. SSE updates upload state; the client also polls as a recovery path. Failed jobs can be retried one file at a time by selecting the original file and matching its checksum.
 - Original downloads and previews are proxied through authenticated API routes. Provider URLs and OAuth tokens are not sent to the browser.

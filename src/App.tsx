@@ -146,6 +146,26 @@ function ProviderIcon({ provider }: { provider: string }) {
   return <span className={`provider-icon ${provider.toLowerCase()}`}><Cloud size={17} /></span>
 }
 
+function LocalFilePreview({ file, className = 'file-preview' }: { file: File; className?: string }) {
+  const isVideo = file.type.startsWith('video/') || /\.(mov|mp4)$/i.test(file.name)
+  const isImage = file.type.startsWith('image/') || /\.(heic|heif|jpe?g|png)$/i.test(file.name)
+  const [source] = useState(() => isImage || isVideo ? URL.createObjectURL(file) : '')
+  const [failed, setFailed] = useState(false)
+
+  useEffect(() => {
+    return () => { if (source) URL.revokeObjectURL(source) }
+  }, [source])
+
+  if (!source || failed || (!isImage && !isVideo)) {
+    return <span className={`${className} file-preview-fallback`}>
+      {isVideo ? <FileVideo size={16} /> : <FileImage size={16} />}
+    </span>
+  }
+  return isVideo
+    ? <video className={className} src={source} autoPlay muted loop playsInline preload="metadata" onError={() => setFailed(true)} />
+    : <img className={className} src={source} alt="" onError={() => setFailed(true)} />
+}
+
 export default function App() {
   const [csrfToken, setCsrfToken] = useState('')
   const [authenticated, setAuthenticated] = useState(false)
@@ -978,6 +998,7 @@ export default function App() {
       />}
       {uploadOpen && <UploadDialog
         accounts={connectedAccounts} pendingFiles={pendingFiles}
+        defaultUploadAccountId={data?.defaultUploadAccountId ?? null}
         plan={plan} groups={groups} mode={uploadMode} busy={busy} hashProgress={hashProgress}
         picker={picker} onPick={selectFiles} onCalculate={calculatePlan} onStart={startUploads}
         onCancel={cancelCurrentDirectUpload} canCancelDirect={canCancelDirect}
@@ -1232,8 +1253,9 @@ function MediaDetails({ item, directUploadsEnabled, onClose, onDownload, onDelet
   </div>
 }
 
-function UploadDialog({ accounts, pendingFiles, plan, groups, mode, busy, hashProgress, picker, onPick, onCalculate, onStart, onCancel, canCancelDirect, onClose, onToggleFile, onDestination }: {
+function UploadDialog({ accounts, pendingFiles, defaultUploadAccountId, plan, groups, mode, busy, hashProgress, picker, onPick, onCalculate, onStart, onCancel, canCancelDirect, onClose, onToggleFile, onDestination }: {
   accounts: Account[]; pendingFiles: PendingFile[]; plan: PlannedJob[]; groups: AllocationGroup[]
+  defaultUploadAccountId: string | null
   mode: 'select' | 'preview' | 'running'; busy: boolean; hashProgress: { name: string; progress: number } | null
   picker: RefObject<HTMLInputElement | null>; onPick: (files: FileList | null) => void; onCalculate: (files?: PendingFile[]) => void
   onStart: (groupNames: Record<string, string>) => void; onCancel: () => void; canCancelDirect: boolean
@@ -1244,6 +1266,10 @@ function UploadDialog({ accounts, pendingFiles, plan, groups, mode, busy, hashPr
   const included = pendingFiles.filter(file => file.included)
   const rejected = plan.filter(file => !file.accepted)
   const totalSize = included.reduce((sum, file) => sum + file.file.size, 0)
+  const defaultAccount = accounts.find(account => account.id === defaultUploadAccountId)
+  const quotaExceeded = Boolean(defaultAccount?.figuresVerified &&
+    Number.isFinite(defaultAccount.storageAvailable) &&
+    totalSize > (defaultAccount.storageAvailable ?? 0))
   return <div className="modal-backdrop" onMouseDown={event => { if (event.target === event.currentTarget && !busy) onClose() }}>
     <div className="upload-modal">
       <header className="modal-heading"><div><h2>Bulk upload</h2><p>Original files are uploaded without conversion or compression.</p></div><button className="icon-button" onClick={onClose} disabled={busy}><X size={18} /></button></header>
@@ -1251,10 +1277,11 @@ function UploadDialog({ accounts, pendingFiles, plan, groups, mode, busy, hashPr
       {mode === 'select' && <>
         <button className="file-picker" onClick={() => picker.current?.click()}><Upload size={22} /><strong>Select photos and videos</strong><span>Choose multiple original files from this device</span></button>
         {hashProgress && <div className="hashing"><span>Fingerprinting {hashProgress.name}</span><div className="progress-track"><span style={{ width: `${hashProgress.progress}%` }} /></div></div>}
-        {pendingFiles.length > 0 && <div className="selection-summary"><strong>{included.length} of {pendingFiles.length} included</strong><span>{formatBytes(totalSize)} · SHA-256 checked locally</span></div>}
+        {pendingFiles.length > 0 && <div className="selection-summary"><strong>{included.length} of {pendingFiles.length} included</strong><span>{formatBytes(totalSize)} selected · {defaultAccount ? `${formatBytes(defaultAccount.storageAvailable)} free on ${defaultAccount.providerName}` : 'choose a default storage destination'} · SHA-256 checked locally</span></div>}
+        {quotaExceeded && <div className="quota-warning">Selected files exceed the available space on {defaultAccount?.providerName}. Exclude files or choose a storage account with more space.</div>}
         {!!pendingFiles.length && <div className="selected-files">{pendingFiles.map(file => <div className="selected-file" key={file.clientId}>
           <input type="checkbox" checked={file.included} onChange={() => onToggleFile(file.clientId)} />
-          {fileKind(file.file.type) === 'Video' ? <FileVideo size={16} /> : <FileImage size={16} />}
+          <LocalFilePreview file={file.file} />
           <span><strong>{file.file.name}</strong><small>{extension(file.file.name)} · {dateTime(file.file.lastModified)}</small></span><b>{formatBytes(file.file.size)}</b>
         </div>)}</div>}
         <div className="notice">File bytes upload directly from this browser to the selected provider. Keep this page open; mobile browsers may pause transfers when backgrounded or closed.</div>
@@ -1270,15 +1297,26 @@ function UploadDialog({ accounts, pendingFiles, plan, groups, mode, busy, hashPr
                 {accounts.map(account => <option value={account.id} key={account.id}>{account.providerName} — {account.email} ({formatBytes(account.storageAvailable)} free)</option>)}
               </select>
             </div>
-            {isExpanded && <div className="group-files">{group.files.map(file => <div key={file.clientId}><span>{file.filename}</span><span>{formatBytes(file.size)}</span><button onClick={() => onToggleFile(file.clientId)}>Exclude</button></div>)}</div>}
+            {isExpanded && <div className="group-files">{group.files.map(file => {
+              const source = pendingFiles.find(item => item.clientId === file.clientId)
+              return <div key={file.clientId}>
+                {source && <LocalFilePreview file={source.file} />}
+                <span>{file.filename}</span><span>{formatBytes(file.size)}</span><button onClick={() => onToggleFile(file.clientId)}>Exclude</button>
+              </div>
+            })}</div>}
           </article>
         })}</div>
         {rejected.length > 0 && <div className="rejected-files"><strong>{rejected.length} files cannot be allocated</strong>{rejected.map(file => <span key={file.clientId}>{file.filename}: {file.error}</span>)}</div>}
         <button className="text-button recalculate" onClick={() => onCalculate()} disabled={busy}><RefreshCw size={14} /> Recheck destinations</button>
       </>}
-      {mode === 'running' && <div className="running-note"><CheckCircle2 size={20} /><strong>Uploads started</strong><span>Per-file provider progress and verification are visible in Live upload activity.</span></div>}
+      {mode === 'running' && <>
+        <div className="running-note"><CheckCircle2 size={20} /><strong>Uploads started</strong><span>Per-file provider progress and verification are visible in Live upload activity.</span></div>
+        <div className="running-files">{included.map(file => <div className="selected-file" key={file.clientId}>
+          <LocalFilePreview file={file.file} /><span><strong>{file.file.name}</strong><small>{formatBytes(file.file.size)}</small></span>
+        </div>)}</div>
+      </>}
       <footer className="modal-footer">
-        {mode === 'select' && <><button className="secondary-button" onClick={onClose} disabled={busy}>Cancel</button><button className="primary-button" onClick={() => onCalculate()} disabled={!included.length || busy || Boolean(hashProgress)}>{busy ? <LoaderCircle className="spin" size={15} /> : <HardDrive size={15} />} Review destinations</button></>}
+        {mode === 'select' && <><button className="secondary-button" onClick={onClose} disabled={busy}>Cancel</button><button className="primary-button" onClick={() => onCalculate()} disabled={!included.length || busy || Boolean(hashProgress) || quotaExceeded}>{busy ? <LoaderCircle className="spin" size={15} /> : <HardDrive size={15} />} Review destinations</button></>}
         {mode === 'preview' && <><button className="secondary-button" onClick={() => onCalculate()} disabled={busy}>Recheck destinations</button><button className="primary-button" onClick={() => onStart(groupNames)} disabled={busy || !groups.length}>{busy ? <LoaderCircle className="spin" size={15} /> : <Upload size={15} />} Start {plan.filter(file => file.accepted).length} uploads</button></>}
         {mode === 'running' && <>
           {busy && canCancelDirect && <button className="secondary-button disconnect-button" onClick={onCancel}>Cancel current upload</button>}

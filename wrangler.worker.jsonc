@@ -13,7 +13,7 @@
     "GOOGLE_REDIRECT_URI": "https://tlotlang-private-cloud-pages.pages.dev/api/oauth/google/callback",
     "MICROSOFT_REDIRECT_URI": "https://tlotlang-private-cloud-pages.pages.dev/api/oauth/onedrive/callback",
     "DROPBOX_REDIRECT_URI": "https://tlotlang-private-cloud-pages.pages.dev/api/oauth/dropbox/callback",
-    "MICROSOFT_CLIENT_ID": "1dd3fc8c-72f0-4179-9e0e-ee909c48ece6",
+    "MICROSOFT_CLIENT_ID": "da5368c3-0925-4a76-a995-de79feb255ef",
     "DROPBOX_CLIENT_ID": "ko5u45lg3cwbkq7"
   },
   "d1_databases": [

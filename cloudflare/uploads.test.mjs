@@ -128,9 +128,14 @@ async function addAccount(database, {
 } = {}) {
   const encrypted = await encryptProviderToken(token, encryptionKey)
   database.prepare(`
-    INSERT INTO accounts(id, user_id, provider, provider_user_id, email, token_data, status)
-    VALUES (?, ?, ?, ?, ?, ?, 'connected')
-  `).run(id, userId, provider, `${id}-subject`, `${provider}-${userId}@example.test`, encrypted)
+    INSERT INTO accounts(
+      id, user_id, provider, provider_user_id, email, token_data,
+      storage_total, storage_used, storage_available, last_synced_at, status
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'connected')
+  `).run(
+    id, userId, provider, `${id}-subject`, `${provider}-${userId}@example.test`,
+    encrypted, 1_000_000_000, 0, 1_000_000_000, Date.now(),
+  )
   return { id, userId, provider }
 }
 
@@ -248,6 +253,47 @@ test('upload planning uses only the selected/default tenant account and rejects 
     { method: 'POST', session: sessions['user-b'] },
   ), env)
   assert.equal(crossTenantSession.status, 404)
+})
+
+test('upload planning and batch creation reject files that exceed verified account space', async t => {
+  const { env, database, sessions } = await createFixture()
+  t.after(() => database.close())
+  const account = await addAccount(database, { id: 'limited-account', provider: 'google' })
+  database.prepare('UPDATE accounts SET storage_available=1500 WHERE id=?').run(account.id)
+  const files = [
+    file('first.jpg', 'e'.repeat(64), account.id),
+    file('second.jpg', 'f'.repeat(64), account.id),
+  ]
+
+  const planned = await worker.fetch(makeRequest('/api/uploads/plan', {
+    method: 'POST',
+    session: sessions['user-a'],
+    body: { files },
+  }), env)
+  assert.equal(planned.status, 200)
+  const plan = await planned.json()
+  assert.equal(plan.jobs[0].accepted, true)
+  assert.equal(plan.jobs[1].accepted, false)
+  assert.match(plan.jobs[1].error, /Not enough verified storage space/)
+
+  const batch = await createBatch(env, sessions['user-a'], files.map(item => ({
+    ...item,
+    groupName: 'limited batch',
+  })))
+  assert.equal(batch.response.status, 409)
+  assert.match(batch.body.error, /Not enough verified storage space/)
+
+  const firstUpload = await createBatch(env, sessions['user-a'], [{
+    ...file('reserved.jpg', '9'.repeat(64), account.id),
+    groupName: 'reserved bytes',
+  }])
+  assert.equal(firstUpload.response.status, 201)
+  const nextPlan = await worker.fetch(makeRequest('/api/uploads/plan', {
+    method: 'POST',
+    session: sessions['user-a'],
+    body: { files: [file('next.jpg', '8'.repeat(64), account.id)] },
+  }), env)
+  assert.equal((await nextPlan.json()).jobs[0].accepted, false)
 })
 
 test('200-file upload planning and batch creation stay within the D1 Free query ceiling', async t => {
