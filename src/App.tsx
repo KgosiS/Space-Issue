@@ -933,7 +933,7 @@ export default function App() {
             <div className="dashboard-grid">
               <section className="panel recent-panel">
                 <div className="panel-heading"><div><h2>Recent files</h2><p>Uploads and supported photos/videos indexed from connected providers.</p></div><button className="text-button" onClick={() => setPage('Library')}>Browse library <ChevronRight size={14} /></button></div>
-                <MediaTable media={media.slice(0, 8)} onSelect={setSelectedMedia} onDownload={download} />
+                <MediaTable media={media.slice(0, 8)} onSelect={setSelectedMedia} onDownload={download} showPreviews />
                 {!media.length && <EmptyState title="No verified files yet" description="Connect a storage account, then upload an original file. Unverified or demo data is never shown." />}
               </section>
               <section className="panel accounts-panel">
@@ -1068,11 +1068,34 @@ function AccountRow({ account }: { account: Account }) {
   </article>
 }
 
-function MediaTable({ media, onSelect, onDownload }: { media: Media[]; onSelect: (item: Media) => void; onDownload: (item: Media) => void }) {
+function MediaThumbnail({ item }: { item: Media }) {
+  const [url, setUrl] = useState('')
+  const [failed, setFailed] = useState(false)
+  const isVideo = item.mimeType.startsWith('video/')
+  const isImage = item.mimeType.startsWith('image/')
+
+  useEffect(() => {
+    if (!isImage && !isVideo) return
+    let active = true
+    void request<{ url: string }>(`/api/media/${encodeURIComponent(item.id)}/link`)
+      .then(result => { if (active) setUrl(result.url) })
+      .catch(() => { if (active) setFailed(true) })
+    return () => { active = false }
+  }, [isImage, isVideo, item.id])
+
+  if (!url || failed || (!isImage && !isVideo)) {
+    return isVideo ? <FileVideo size={17} /> : <FileImage size={17} />
+  }
+  return isVideo
+    ? <video className="dashboard-thumbnail" src={url} muted autoPlay loop playsInline preload="metadata" onError={() => setFailed(true)} />
+    : <img className="dashboard-thumbnail" src={url} alt="" onError={() => setFailed(true)} />
+}
+
+function MediaTable({ media, onSelect, onDownload, showPreviews = false }: { media: Media[]; onSelect: (item: Media) => void; onDownload: (item: Media) => void; showPreviews?: boolean }) {
   if (!media.length) return null
   return <div className="table-scroll"><table><thead><tr><th>Original file</th><th>Exact storage location</th><th>Modified / uploaded</th><th>Size</th><th>Library status</th><th></th></tr></thead><tbody>
     {media.map(item => <tr key={item.id}>
-      <td><button className="filename-button" onClick={() => onSelect(item)}><span className="file-icon">{fileKind(item.mimeType) === 'Video' ? <FileVideo size={17} /> : <FileImage size={17} />}</span><span><strong>{item.filename}</strong><small>{item.mimeType || 'Unknown format'}</small></span></button></td>
+      <td><button className="filename-button" onClick={() => onSelect(item)}><span className={`file-icon ${showPreviews ? 'with-preview' : ''}`}>{showPreviews ? <MediaThumbnail item={item} /> : fileKind(item.mimeType) === 'Video' ? <FileVideo size={17} /> : <FileImage size={17} />}</span><span><strong>{item.filename}</strong><small>{item.mimeType || 'Unknown format'}</small></span></button></td>
       <td><span className="location-cell"><ProviderIcon provider={item.provider} /><span><strong>{item.provider}</strong><small>{item.accountEmail} · {item.folder}</small></span></span></td>
       <td>{dateTime(item.uploadedAt)}</td><td>{formatBytes(item.size)}</td>
       <td><span className="verified-tag"><CheckCircle2 size={13} />{item.isIndexed ? 'Indexed' : 'Verified'}</span></td>
