@@ -244,4 +244,5 @@ test('static Pages policy includes strict defaults and required direct-provider 
   assert.ok(headers.includes('https://*.1drv.com'))
   assert.ok(headers.includes('https://1drv.ms'))
   assert.ok(headers.includes('https://docs.google.com'))
+  assert.ok(headers.includes('https://drive.usercontent.google.com'))
 })

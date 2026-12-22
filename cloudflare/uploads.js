@@ -148,8 +148,9 @@ async function loadReservedUploadBytes(userId, env) {
 }
 
 function accountAvailableBytes(account, reservedBytes) {
-  if (!account?.last_synced_at || !Number.isSafeInteger(account.storage_available) ||
-    account.storage_available < 0) return null
+  if (!account?.last_synced_at) return null
+  if (account.provider === 'google' && account.storage_available === null) return Infinity
+  if (!Number.isSafeInteger(account.storage_available) || account.storage_available < 0) return null
   return Math.max(0, account.storage_available - (reservedBytes.get(account.id) ?? 0))
 }
 
@@ -1043,7 +1044,8 @@ function safeProviderLink(provider, value) {
   if (!link) return ''
   const hostname = new URL(link).hostname.toLowerCase()
   if (provider === 'google' &&
-    (hostname === 'drive.google.com' || hostname === 'docs.google.com')) return link
+    (hostname === 'drive.google.com' || hostname === 'docs.google.com' ||
+      hostname === 'drive.usercontent.google.com')) return link
   if (provider === 'onedrive' &&
     (hostname.endsWith('.sharepoint.com') || hostname.endsWith('.1drv.com') ||
       hostname === '1drv.ms')) return link

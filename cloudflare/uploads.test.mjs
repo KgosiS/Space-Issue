@@ -294,6 +294,24 @@ test('upload planning and batch creation reject files that exceed verified accou
     body: { files: [file('next.jpg', '8'.repeat(64), account.id)] },
   }), env)
   assert.equal((await nextPlan.json()).jobs[0].accepted, false)
+
+  const unlimited = await addAccount(database, { id: 'unlimited-google-account', provider: 'google' })
+  database.prepare(`
+    UPDATE accounts SET storage_total=NULL, storage_used=123,
+      storage_available=NULL, last_synced_at=? WHERE id=?
+  `).run(Date.now(), unlimited.id)
+  const unlimitedFile = file('unlimited.jpg', '7'.repeat(64), unlimited.id)
+  const unlimitedPlan = await worker.fetch(makeRequest('/api/uploads/plan', {
+    method: 'POST',
+    session: sessions['user-a'],
+    body: { files: [unlimitedFile] },
+  }), env)
+  assert.equal((await unlimitedPlan.json()).jobs[0].accepted, true)
+  const unlimitedBatch = await createBatch(env, sessions['user-a'], [{
+    ...unlimitedFile,
+    groupName: 'unlimited destination',
+  }])
+  assert.equal(unlimitedBatch.response.status, 201)
 })
 
 test('200-file upload planning and batch creation stay within the D1 Free query ceiling', async t => {
@@ -715,7 +733,7 @@ test('direct-link and delete APIs are tenant-scoped and distinguish provider del
         size: 1024,
         mimeType: 'image/jpeg',
         trashed: false,
-        webContentLink: 'https://drive.google.com/uc?id=verified-file',
+        webContentLink: 'https://drive.usercontent.google.com/download?id=verified-file',
       })
     }
     if (url.hostname === 'www.googleapis.com' && url.pathname.endsWith('/verified-file') && init.method === 'DELETE') {
@@ -746,7 +764,7 @@ test('direct-link and delete APIs are tenant-scoped and distinguish provider del
     session: sessions['user-a'],
   }), env)
   assert.equal(link.status, 200)
-  assert.equal((await link.json()).url, 'https://drive.google.com/uc?id=verified-file')
+  assert.equal((await link.json()).url, 'https://drive.usercontent.google.com/download?id=verified-file')
 
   const otherTenant = await worker.fetch(makeRequest(`/api/media/${media.id}/link`, {
     session: sessions['user-b'],

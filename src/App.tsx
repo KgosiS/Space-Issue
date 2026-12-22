@@ -114,6 +114,10 @@ const formatBytes = (value: number | null | undefined) => {
 const dateTime = (time?: number | null) => time ? new Date(time).toLocaleString() : '—'
 const extension = (filename: string) => filename.split('.').pop()?.toUpperCase() ?? 'FILE'
 const fileKind = (mimeType: string) => mimeType.startsWith('video/') ? 'Video' : mimeType.startsWith('image/') ? 'Photo' : 'File'
+const accountFreeSpace = (account: Account) =>
+  account.provider === 'google' && account.figuresVerified && account.storageAvailable === null
+    ? 'Unlimited'
+    : `${formatBytes(account.storageAvailable)} free`
 
 async function sha256File(file: File, onProgress: (progress: number) => void) {
   const hash = sha256.create()
@@ -149,12 +153,17 @@ function ProviderIcon({ provider }: { provider: string }) {
 function LocalFilePreview({ file, className = 'file-preview' }: { file: File; className?: string }) {
   const isVideo = file.type.startsWith('video/') || /\.(mov|mp4)$/i.test(file.name)
   const isImage = file.type.startsWith('image/') || /\.(heic|heif|jpe?g|png)$/i.test(file.name)
-  const [source] = useState(() => isImage || isVideo ? URL.createObjectURL(file) : '')
+  const [source, setSource] = useState('')
   const [failed, setFailed] = useState(false)
 
   useEffect(() => {
-    return () => { if (source) URL.revokeObjectURL(source) }
-  }, [source])
+    if (!isImage && !isVideo) return
+    const url = URL.createObjectURL(file)
+    // The object URL must be recreated for every Strict Mode effect setup.
+    // oxlint-disable-next-line react/set-state-in-effect
+    setSource(url)
+    return () => URL.revokeObjectURL(url)
+  }, [file, isImage, isVideo])
 
   if (!source || failed || (!isImage && !isVideo)) {
     return <span className={`${className} file-preview-fallback`}>
@@ -999,6 +1008,7 @@ export default function App() {
       {uploadOpen && <UploadDialog
         accounts={connectedAccounts} pendingFiles={pendingFiles}
         defaultUploadAccountId={data?.defaultUploadAccountId ?? null}
+        error={error} onDismissError={() => setError('')}
         plan={plan} groups={groups} mode={uploadMode} busy={busy} hashProgress={hashProgress}
         picker={picker} onPick={selectFiles} onCalculate={calculatePlan} onStart={startUploads}
         onCancel={cancelCurrentDirectUpload} canCancelDirect={canCancelDirect}
@@ -1253,9 +1263,10 @@ function MediaDetails({ item, directUploadsEnabled, onClose, onDownload, onDelet
   </div>
 }
 
-function UploadDialog({ accounts, pendingFiles, defaultUploadAccountId, plan, groups, mode, busy, hashProgress, picker, onPick, onCalculate, onStart, onCancel, canCancelDirect, onClose, onToggleFile, onDestination }: {
+function UploadDialog({ accounts, pendingFiles, defaultUploadAccountId, error, onDismissError, plan, groups, mode, busy, hashProgress, picker, onPick, onCalculate, onStart, onCancel, canCancelDirect, onClose, onToggleFile, onDestination }: {
   accounts: Account[]; pendingFiles: PendingFile[]; plan: PlannedJob[]; groups: AllocationGroup[]
   defaultUploadAccountId: string | null
+  error: string; onDismissError: () => void
   mode: 'select' | 'preview' | 'running'; busy: boolean; hashProgress: { name: string; progress: number } | null
   picker: RefObject<HTMLInputElement | null>; onPick: (files: FileList | null) => void; onCalculate: (files?: PendingFile[]) => void
   onStart: (groupNames: Record<string, string>) => void; onCancel: () => void; canCancelDirect: boolean
@@ -1273,11 +1284,12 @@ function UploadDialog({ accounts, pendingFiles, defaultUploadAccountId, plan, gr
   return <div className="modal-backdrop" onMouseDown={event => { if (event.target === event.currentTarget && !busy) onClose() }}>
     <div className="upload-modal">
       <header className="modal-heading"><div><h2>Bulk upload</h2><p>Original files are uploaded without conversion or compression.</p></div><button className="icon-button" onClick={onClose} disabled={busy}><X size={18} /></button></header>
+      {error && <div className="alert upload-error"><CircleAlert size={16} /><span>{error}</span><button aria-label="Dismiss" onClick={onDismissError}><X size={15} /></button></div>}
       <input ref={picker} hidden type="file" multiple accept="image/heic,image/heif,image/jpeg,image/png,video/quicktime,video/mp4,.heic,.heif,.jpg,.jpeg,.png,.mov,.mp4" onChange={event => { onPick(event.target.files); event.currentTarget.value = '' }} />
       {mode === 'select' && <>
         <button className="file-picker" onClick={() => picker.current?.click()}><Upload size={22} /><strong>Select photos and videos</strong><span>Choose multiple original files from this device</span></button>
         {hashProgress && <div className="hashing"><span>Fingerprinting {hashProgress.name}</span><div className="progress-track"><span style={{ width: `${hashProgress.progress}%` }} /></div></div>}
-        {pendingFiles.length > 0 && <div className="selection-summary"><strong>{included.length} of {pendingFiles.length} included</strong><span>{formatBytes(totalSize)} selected · {defaultAccount ? `${formatBytes(defaultAccount.storageAvailable)} free on ${defaultAccount.providerName}` : 'choose a default storage destination'} · SHA-256 checked locally</span></div>}
+        {pendingFiles.length > 0 && <div className="selection-summary"><strong>{included.length} of {pendingFiles.length} included</strong><span>{formatBytes(totalSize)} selected · {defaultAccount ? `${accountFreeSpace(defaultAccount)} on ${defaultAccount.providerName}` : 'choose a default storage destination'} · SHA-256 checked locally</span></div>}
         {quotaExceeded && <div className="quota-warning">Selected files exceed the available space on {defaultAccount?.providerName}. Exclude files or choose a storage account with more space.</div>}
         {!!pendingFiles.length && <div className="selected-files">{pendingFiles.map(file => <div className="selected-file" key={file.clientId}>
           <input type="checkbox" checked={file.included} onChange={() => onToggleFile(file.clientId)} />
@@ -1294,7 +1306,7 @@ function UploadDialog({ accounts, pendingFiles, defaultUploadAccountId, plan, gr
             <div className="group-top"><button className="expand-button" onClick={() => setExpanded(current => isExpanded ? current.filter(key => key !== group.key) : [...current, group.key])}>{isExpanded ? '−' : '+'}</button>
               <div className="group-main"><input value={groupNames[group.key] ?? group.name} onChange={event => setGroupNames(current => ({ ...current, [group.key]: event.target.value }))} aria-label="Group name" /><span>{group.files.length} files · {formatBytes(group.totalBytes)}</span></div>
               <select value={group.account.id} onChange={event => onDestination(group, event.target.value)} aria-label="Destination account">
-                {accounts.map(account => <option value={account.id} key={account.id}>{account.providerName} — {account.email} ({formatBytes(account.storageAvailable)} free)</option>)}
+                {accounts.map(account => <option value={account.id} key={account.id}>{account.providerName} — {account.email} ({accountFreeSpace(account)})</option>)}
               </select>
             </div>
             {isExpanded && <div className="group-files">{group.files.map(file => {
